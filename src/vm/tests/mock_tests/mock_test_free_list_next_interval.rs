@@ -1,4 +1,5 @@
-// GITHUB-CI: MMTK_PLAN=MarkSweep
+// GITHUB-CI: MMTK_PLAN=MarkSweep,IncrementalMarkSweep
+// GITHUB-CI: FEATURES=eager_sweeping
 
 use super::mock_test_prelude::*;
 use crate::plan::AllocationSemantics;

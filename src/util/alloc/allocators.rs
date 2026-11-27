@@ -221,6 +221,13 @@ pub enum AllocatorInfo {
     ///
     /// If `start` is zero, the binding calls [`crate::memory_manager::alloc`]. The binding must zero
     /// every cell it takes on a fast path.
+    ///
+    /// While the byte at [`crate::memory_manager::get_allocate_as_live_flag_address`] is nonzero
+    /// (an incremental mark is in progress), a fast-path object must be marked live, which is
+    /// what [`crate::memory_manager::post_alloc`] does: either call `post_alloc`, or set the
+    /// object's [`crate::vm::ObjectModel::LOCAL_MARK_BIT_SPEC`] bit (in the header, or on the
+    /// side at the address given by
+    /// [`crate::memory_manager::get_local_mark_bit_side_metadata`]).
     FreeList {
         /// The byte offset from the mutator's pointer to the allocator's `cursors` array.
         cursors_offset: usize,
