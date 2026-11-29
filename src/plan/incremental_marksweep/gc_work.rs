@@ -3,9 +3,10 @@ use crate::plan::tracing::{PlanTrace, Trace};
 use crate::policy::immix::TRACE_KIND_FAST;
 use crate::scheduler::gc_work::RootKind;
 use crate::scheduler::{GCWork, GCWorkContext, GCWorker, WorkBucketStage};
+use crate::util::gray_pool::GrayPool;
 use crate::util::{scanning_helper, ObjectReference};
 use crate::vm::slot::Slot;
-use crate::vm::{RootsWorkFactory, VMBinding};
+use crate::vm::{ObjectModel, RootsWorkFactory, VMBinding};
 use crate::MMTK;
 use std::marker::PhantomData;
 
@@ -93,6 +94,10 @@ pub struct IncrementalMarkSweepMark<VM: VMBinding> {
 impl<VM: VMBinding> IncrementalMarkSweepMark<VM> {
     /// Split threshold: offload half of the stack to a new packet above this size.
     const OVERFLOW: usize = 8192;
+    /// The size from which an object's children are traced by separate packets.
+    const LARGE_OBJECT_BYTES: usize = 16 * 1024;
+    /// Objects per packet when splitting a large object or a yielding packet.
+    const SPLIT_THRESHOLD: usize = 16 * 1024;
 
     pub fn new(
         objects: Vec<ObjectReference>,
@@ -104,6 +109,14 @@ impl<VM: VMBinding> IncrementalMarkSweepMark<VM> {
             already_marked,
             stage,
             _p: PhantomData,
+        }
+    }
+
+    /// Splits `objects` into chunks so later packets run in parallel.
+    fn spill(pool: &GrayPool, mut objects: Vec<ObjectReference>) {
+        while !objects.is_empty() {
+            let at = objects.len().saturating_sub(Self::SPLIT_THRESHOLD);
+            pool.push(objects.split_off(at));
         }
     }
 }
@@ -125,33 +138,75 @@ impl<VM: VMBinding> GCWork<VM> for IncrementalMarkSweepMark<VM> {
         // Once the increment ends, spill queued packets without scanning.
         if plan.increment_ending() {
             if self.already_marked {
-                plan.gray.push(initial);
+                Self::spill(&plan.gray, initial);
             } else {
-                plan.satb.push(initial);
+                Self::spill(&plan.satb, initial);
             }
             return;
         }
+
+        let mut cost = 0usize;
         if self.already_marked {
             stack = initial;
         } else {
-            for o in initial {
-                trace.trace_object(worker, o, &mut |e: ObjectReference| stack.push(e));
+            let mut untraced = initial;
+            let mut next = 0;
+            while next < untraced.len() {
+                trace.trace_object(worker, untraced[next], &mut |e: ObjectReference| {
+                    stack.push(e)
+                });
+                next += 1;
+                cost += 1;
+                if cost > check_every {
+                    cost = 0;
+                    if plan.should_yield() {
+                        Self::spill(&plan.satb, untraced.split_off(next));
+                        Self::spill(&plan.gray, stack);
+                        return;
+                    }
+                }
             }
         }
 
-        let mut cost = 0usize;
         while let Some(object) = stack.pop() {
-            let mut pointers = 0usize;
-            scanning_helper::visit_children_non_moving::<VM>(tls, object, &mut |child| {
-                pointers += 1;
-                trace.trace_object(worker, child, &mut |e: ObjectReference| stack.push(e))
-            });
-            trace.post_scan_object(object);
-            cost += 2 + pointers;
+            if VM::VMObjectModel::get_current_size(object) >= Self::LARGE_OBJECT_BYTES {
+                let started = std::time::Instant::now();
+                let mut children = Vec::new();
+                scanning_helper::visit_children_non_moving::<VM>(tls, object, &mut |child| {
+                    children.push(child);
+                    child
+                });
+                trace.post_scan_object(object);
+                cost += 2;
+                debug!(
+                    "IncrementalMarkSweep: large object {} has {} children, enumerated in {:?}",
+                    object,
+                    children.len(),
+                    started.elapsed()
+                );
+                let mut packets: Vec<Box<dyn GCWork<VM>>> = Vec::new();
+                while !children.is_empty() {
+                    let at = children.len().saturating_sub(Self::SPLIT_THRESHOLD);
+                    packets.push(Box::new(IncrementalMarkSweepMark::<VM>::new(
+                        children.split_off(at),
+                        false,
+                        self.stage,
+                    )));
+                }
+                worker.scheduler().work_buckets[self.stage].bulk_add(packets);
+            } else {
+                let mut pointers = 0usize;
+                scanning_helper::visit_children_non_moving::<VM>(tls, object, &mut |child| {
+                    pointers += 1;
+                    trace.trace_object(worker, child, &mut |e: ObjectReference| stack.push(e))
+                });
+                trace.post_scan_object(object);
+                cost += 2 + pointers;
+            }
             if cost > check_every {
                 cost = 0;
                 if plan.should_yield() {
-                    plan.gray.push(stack);
+                    Self::spill(&plan.gray, stack);
                     return;
                 }
             }
@@ -185,19 +240,25 @@ impl<VM: VMBinding> GCWork<VM> for IncrementalMarkSweepResumeMarking<VM> {
             .get_plan()
             .downcast_ref::<IncrementalMarkSweep<VM>>()
             .unwrap();
-        let bucket = &mmtk.scheduler.work_buckets[self.stage];
+        let mut packets: Vec<Box<dyn GCWork<VM>>> = Vec::new();
+
         for chunk in plan.satb.take_all() {
-            bucket.add(IncrementalMarkSweepMark::<VM>::new(
+            packets.push(Box::new(IncrementalMarkSweepMark::<VM>::new(
                 chunk, false, self.stage,
-            ));
+            )));
         }
+
         for chunk in plan.gray.take_all() {
-            bucket.add(IncrementalMarkSweepMark::<VM>::new(chunk, true, self.stage));
+            packets.push(Box::new(IncrementalMarkSweepMark::<VM>::new(
+                chunk, true, self.stage,
+            )));
         }
+        mmtk.scheduler.work_buckets[self.stage].bulk_add(packets);
     }
 }
 
-/// Time-bounded sweeping of the blocks the last `FinalMark` left unswept.
+/// Sweeps the blocks the last `FinalMark` left unswept, and frees those with no marked object.
+/// Runs in a sweep increment until its deadline.
 pub struct IncrementalMarkSweepSweep<VM: VMBinding>(PhantomData<VM>);
 impl<VM: VMBinding> IncrementalMarkSweepSweep<VM> {
     pub fn new() -> Self {

@@ -42,6 +42,12 @@ impl<VM: VMBinding> IncrementalMarkSweepBarrierSemantics<VM> {
     }
 
     fn log_fields(&mut self, src: ObjectReference) {
+        // Log bits stay set after a cycle, until the next `InitialMark` sets them all again.
+        // Outside marking there is nothing to log, so only clear the bit.
+        if !self.plan.is_marking() {
+            Self::UNLOG_BIT_SPEC.store_atomic::<VM, u8>(src, 0, None, Ordering::SeqCst);
+            return;
+        }
         let tls = self.tls.0;
         src.iterate_fields::<VM, _>(tls, |s: VM::VMSlot| {
             if let Some(old) = s.load() {

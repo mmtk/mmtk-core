@@ -70,8 +70,8 @@ pub enum BlockAcquireResult {
 ///
 /// A plan may defer eager sweeping of a collection with [`MarkSweepSpace::set_defer_sweep`]: the
 /// release phase then moves the marked blocks to the global unswept lists. They are swept by
-/// [`MarkSweepSpace::sweep_unswept_blocks`], or by an allocator that takes one. All of them must be
-/// swept, or the next collection started, before mark bits change again.
+/// [`MarkSweepSpace::sweep_unswept_blocks`] only: allocators never take an unswept block with
+/// eager sweeping. All of them must be swept, or the next collection started, before mark bits change again.
 pub struct MarkSweepSpace<VM: VMBinding> {
     pub common: CommonSpace<VM>,
     pr: BlockPageResource<VM, Block>,
@@ -114,11 +114,16 @@ impl AbandonedBlockLists {
     }
 
     fn sweep_later<VM: VMBinding>(&mut self, space: &MarkSweepSpace<VM>) {
+        let eager = cfg!(feature = "eager_sweeping");
+        // A deferred sweep releases the unmarked blocks when it reaches them.
+        let release = !space.defers_block_release();
         for i in 0..MI_BIN_FULL {
             // Release free blocks
-            self.available[i].release_blocks(space);
-            self.consumed[i].release_blocks(space);
-            if cfg!(not(feature = "eager_sweeping")) {
+            if release {
+                self.available[i].release_blocks(space);
+                self.consumed[i].release_blocks(space);
+            }
+            if !eager {
                 self.unswept[i].release_blocks(space);
             } else {
                 // If we do eager sweeping, we should have no unswept blocks.
@@ -130,7 +135,7 @@ impl AbandonedBlockLists {
 
             // For lazy sweeping, we move blocks from available and consumed to unswept.  When an
             // allocator tries to use them, they will sweep the block.
-            if cfg!(not(feature = "eager_sweeping")) {
+            if !eager {
                 self.unswept[i].append(&mut self.available[i]);
                 self.unswept[i].append(&mut self.consumed[i]);
             }
@@ -374,6 +379,18 @@ impl<VM: VMBinding> MarkSweepSpace<VM> {
         }
     }
 
+    /// Whether the current collection leaves unmarked blocks to the sweep.
+    pub(crate) fn defers_block_release(&self) -> bool {
+        self.can_defer_sweep()
+    }
+
+    /// Hand the blocks that GC workers released since the last flush to the page resource, so
+    /// that they can be allocated again. Call while no GC worker runs, such as at the end of a
+    /// pause.
+    pub(crate) fn flush_released_blocks(&self) {
+        self.pr.flush_all();
+    }
+
     /// Whether sweeping merges adjacent free cells into intervals for bump allocation. See the
     /// option [`crate::util::options::Options::marksweep_free_intervals`].
     pub(crate) fn coalesce_free_cells(&self) -> bool {
@@ -526,7 +543,7 @@ impl<VM: VMBinding> MarkSweepSpace<VM> {
                 }
             }
 
-            {
+            if cfg!(not(feature = "eager_sweeping")) {
                 let abandoned_unswept = &mut abandoned.unswept;
                 if !abandoned_unswept[bin].is_empty() {
                     let block = abandoned_unswept[bin].pop().unwrap();
@@ -606,7 +623,9 @@ impl<VM: VMBinding> MarkSweepSpace<VM> {
     }
 
     /// Sweep blocks left by a deferred sweep until `should_yield` returns true or none are left.
-    /// May be called by several GC workers at once, while mutators are stopped.
+    /// May be called by several GC workers at once, while mutators are stopped. A block without a
+    /// marked object is released instead, so the pause must call
+    /// [`MarkSweepSpace::flush_released_blocks`] once no worker runs.
     pub(crate) fn sweep_unswept_blocks(&self, mut should_yield: impl FnMut() -> bool) {
         /// Blocks taken per lock acquisition, and between two yield checks.
         const BATCH: usize = 16;
@@ -626,6 +645,14 @@ impl<VM: VMBinding> MarkSweepSpace<VM> {
             if batch.is_empty() {
                 return;
             }
+            batch.retain(|(_, block)| {
+                if block.get_state() == BlockState::Unmarked {
+                    self.release_block(*block);
+                    false
+                } else {
+                    true
+                }
+            });
             for (_, block) in &batch {
                 block.sweep(self);
             }

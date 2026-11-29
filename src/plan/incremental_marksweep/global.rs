@@ -25,7 +25,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// Current state of incremental marking cycle.
+/// State of the incremental cycle.
+///
+/// ```text
+/// Idle -> Triggered -> Marking <-> ReadyToFinish -> Sweeping -> Idle
+/// ```
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bytemuck::NoUninit)]
 pub enum IncrementalMarkSweepState {
@@ -53,6 +57,8 @@ pub struct IncrementalMarkSweep<VM: VMBinding> {
     sync_requested: AtomicBool,
     /// The current sweep increment runs without a deadline, as an allocation failed.
     finish_sweep: AtomicBool,
+    /// The current pause started in `ReadyToFinish` and finishes the cycle if marking drains.
+    started_ready: AtomicBool,
     /// Incremental mode. If false, every GC is `Full`.
     incremental: bool,
 
@@ -112,7 +118,9 @@ impl<VM: VMBinding> Plan for IncrementalMarkSweep<VM> {
             }
             // Sweeping releases no pages, so a full heap needs a collection. The next cycle
             // can only be triggered once sweeping is done.
-            IncrementalMarkSweepState::Sweeping => heap_full,
+            IncrementalMarkSweepState::Sweeping => {
+                heap_full || (self.get_used_pages() << LOG_BYTES_IN_PAGE) > self.trigger_bytes()
+            }
             IncrementalMarkSweepState::Marking | IncrementalMarkSweepState::ReadyToFinish => {
                 if heap_full {
                     // Finish the cycle stop-the-world, or run one quantum now.
@@ -144,14 +152,15 @@ impl<VM: VMBinding> Plan for IncrementalMarkSweep<VM> {
                     Pause::InitialMark
                 }
             }
-            IncrementalMarkSweepState::Marking => {
-                if self.sync_requested.load(Ordering::SeqCst) || user || attempts > 1 {
+            IncrementalMarkSweepState::Marking | IncrementalMarkSweepState::ReadyToFinish => {
+                if self.urgent() {
                     Pause::FinalMark
                 } else {
+                    // `ReadyToFinish`: an increment that turns into the `FinalMark` once it
+                    // finds nothing left to mark. See `on_marking_drained`.
                     Pause::Increment
                 }
             }
-            IncrementalMarkSweepState::ReadyToFinish => Pause::FinalMark,
             IncrementalMarkSweepState::Sweeping => {
                 if user || attempts > 1 || (heap_full && self.synchronous_gc_on_oom()) {
                     // A `Full` sweeps everything, including what is left to sweep.
@@ -253,14 +262,12 @@ impl<VM: VMBinding> Plan for IncrementalMarkSweep<VM> {
             Pause::FinalMark => {
                 debug_assert!(self.gray.is_empty() && self.satb.is_empty());
                 // Sweep in later increments, unless someone is waiting for this collection.
-                let gs = &self.base().global_state;
-                let urgent = self.sync_requested.load(Ordering::SeqCst)
-                    || gs.is_user_triggered_collection()
-                    || gs.cur_collection_attempts.load(Ordering::SeqCst) > 1;
-                self.ms.set_defer_sweep(!urgent);
+                let defer = !self.urgent();
+                self.ms.set_defer_sweep(defer);
                 self.ms.release();
                 self.common.release(tls, true);
-                self.ms.clear_side_log_bits();
+                // The space's log bits stay set: the barrier clears them outside marking. The
+                // other spaces clear theirs in bulk.
                 self.common
                     .schedule_unlog_bits_op(UnlogBitsOperation::BulkClear);
             }
@@ -271,6 +278,10 @@ impl<VM: VMBinding> Plan for IncrementalMarkSweep<VM> {
     fn on_pause_start(&self, mmtk: &'static MMTK<VM>) {
         let pause = self.current_pause().unwrap();
         let slice = self.timer.start_gc_increment();
+        self.started_ready.store(
+            self.state() == IncrementalMarkSweepState::ReadyToFinish,
+            Ordering::SeqCst,
+        );
         self.yielding.store(false, Ordering::SeqCst);
         self.ending.store(false, Ordering::SeqCst);
         match pause {
@@ -291,8 +302,6 @@ impl<VM: VMBinding> Plan for IncrementalMarkSweep<VM> {
 
     fn on_pause_end(&mut self, mmtk: &'static MMTK<VM>, tls: VMWorkerThread) {
         let pause = self.current_pause().unwrap();
-        #[cfg(all(test, feature = "mock_test"))]
-        let sync = self.sync_requested.load(Ordering::SeqCst);
         match pause {
             Pause::InitialMark | Pause::Increment => {
                 if pause == Pause::InitialMark {
@@ -304,7 +313,14 @@ impl<VM: VMBinding> Plan for IncrementalMarkSweep<VM> {
                 // does not become a `FinalMark`.
                 mmtk.state.allocation_success.store(true, Ordering::SeqCst);
                 let next = if self.state() == IncrementalMarkSweepState::Sweeping {
-                    self.state_after_sweeping()
+                    self.ms.flush_released_blocks();
+                    let next = self.state_after_sweeping();
+                    if next == IncrementalMarkSweepState::Idle {
+                        // The garbage that was left unswept no longer counts as in use.
+                        self.rearm_trigger();
+                        debug!("IncrementalMarkSweep: sweep done");
+                    }
+                    next
                 } else if self.gray.is_empty() && self.satb.is_empty() {
                     IncrementalMarkSweepState::ReadyToFinish
                 } else {
@@ -315,8 +331,12 @@ impl<VM: VMBinding> Plan for IncrementalMarkSweep<VM> {
             Pause::FinalMark | Pause::Full => {
                 self.ms.end_of_gc();
                 self.common.on_pause_end(tls);
-                self.state
-                    .store(self.state_after_sweeping(), Ordering::SeqCst);
+                let next = self.state_after_sweeping();
+                if next == IncrementalMarkSweepState::Sweeping {
+                    // As above: the sweep that frees memory runs in the next pause.
+                    mmtk.state.allocation_success.store(true, Ordering::SeqCst);
+                }
+                self.state.store(next, Ordering::SeqCst);
                 self.sync_requested.store(false, Ordering::SeqCst);
                 self.rearm_trigger();
                 mmtk.gc_trigger.policy.on_gc_end(mmtk);
@@ -442,6 +462,7 @@ impl<VM: VMBinding> IncrementalMarkSweep<VM> {
             previous_pause: Atomic::new(None),
             sync_requested: AtomicBool::new(false),
             finish_sweep: AtomicBool::new(false),
+            started_ready: AtomicBool::new(false),
             incremental,
             gray: GrayPool::default(),
             satb: GrayPool::default(),
@@ -457,13 +478,6 @@ impl<VM: VMBinding> IncrementalMarkSweep<VM> {
         }
     }
 
-    /// Whether the alarm thread has been started and not yet joined.
-    #[cfg(all(test, feature = "mock_test"))]
-    #[cfg_attr(not(feature = "eager_sweeping"), allow(dead_code))]
-    pub(super) fn alarm_thread_running(&self) -> bool {
-        self.alarm.handle.lock().unwrap().is_some()
-    }
-
     pub(super) fn state(&self) -> IncrementalMarkSweepState {
         self.state.load(Ordering::SeqCst)
     }
@@ -477,11 +491,24 @@ impl<VM: VMBinding> IncrementalMarkSweep<VM> {
 
     /// The state after a pause that has swept, or left blocks to sweep.
     fn state_after_sweeping(&self) -> IncrementalMarkSweepState {
-        if self.ms.has_unswept_blocks() {
+        if self.has_sweep_work() {
             IncrementalMarkSweepState::Sweeping
         } else {
             IncrementalMarkSweepState::Idle
         }
+    }
+
+    fn has_sweep_work(&self) -> bool {
+        self.ms.has_unswept_blocks()
+    }
+
+    /// Whether whoever waits for the collection needs it to finish in this pause: a user
+    /// request, a repeated failure, or an allocation failure during a cycle.
+    fn urgent(&self) -> bool {
+        let gs = &self.base().global_state;
+        self.sync_requested.load(Ordering::SeqCst)
+            || gs.is_user_triggered_collection()
+            || gs.cur_collection_attempts.load(Ordering::SeqCst) > 1
     }
 
     fn synchronous_gc_on_oom(&self) -> bool {
@@ -561,20 +588,24 @@ impl<VM: VMBinding> IncrementalMarkSweep<VM> {
         true
     }
 
-    /// Called when the marking work of an InitialMark or Increment pause drains. If marking
-    /// is complete and the GC gets another beat, turn this pause into a FinalMark.
+    /// Called when an `InitialMark` or `Increment` pause drains its marking work. The pause
+    /// becomes the `FinalMark` if it started in `ReadyToFinish` or may take another beat.
+    /// Otherwise it ends and the next pause checks for more work.
     pub(super) fn on_marking_drained(&'static self, scheduler: &GCWorkScheduler<VM>) {
         if self.ending.load(Ordering::SeqCst) || !self.gray.is_empty() || !self.satb.is_empty() {
             return;
         }
         let _guard = self.yield_lock.lock().unwrap();
         self.yielding.store(true, Ordering::SeqCst);
-        if !self.timer.should_gc_double_beat() {
+        if self.started_ready.load(Ordering::SeqCst) {
+            // The pause is charged to the GC when it ends.
+        } else if !self.timer.should_gc_double_beat() {
             self.ending.store(true, Ordering::SeqCst);
             return;
+        } else {
+            self.timer.start_gc_double_beat();
         }
-        self.timer.start_gc_double_beat();
-        debug!("IncrementalMarkSweep: marking complete, finishing the cycle in this pause");
+        debug!("IncrementalMarkSweep: marking terminated, finishing the cycle in this pause");
         self.current_pause
             .store(Some(Pause::FinalMark), Ordering::SeqCst);
         self.begin_final_mark();
@@ -588,7 +619,7 @@ impl<VM: VMBinding> IncrementalMarkSweep<VM> {
         self.set_allocate_black(false);
     }
 
-    /// Reference processing and release of a `FinalMark`.
+    /// The part of `FinalMark` that ignores the deadline: weak references and finalization.
     fn schedule_final_mark_tail(&'static self, scheduler: &GCWorkScheduler<VM>) {
         use crate::plan::tracing::gc_work::weakref::VMProcessWeakRefs;
         use crate::scheduler::gc_work::Release;
