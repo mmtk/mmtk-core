@@ -69,7 +69,7 @@ it. Bindings may optionally inline the fast path.
 API changes:
 
 *   enum `util::alloc::AllocatorInfo`
-    -   `FreeList { cursors_offset, limits_offset }` is added.
+    -   `FreeList { cursors_offset, limits_offset, nexts_offset }` is added.
         +   `FreeListAllocator` now has a bump region per bin: `cursors[bin]` and `limits[bin]`.
             To allocate, pick the bin, load the cursor and limit, and if
             `cursor + cell_size <= limit`, store `cursor + cell_size` back and use the cell at

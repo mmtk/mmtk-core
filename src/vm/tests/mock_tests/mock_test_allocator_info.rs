@@ -53,16 +53,16 @@ pub fn test_allocator_info() {
                         let AllocatorInfo::FreeList {
                             cursors_offset,
                             limits_offset,
+                            nexts_offset,
                         } = allocator_info
                         else {
                             panic!("Expected AllocatorInfo for a free list allocator");
                         };
-                        // `limits` follows `cursors`, one word per bin.
-                        assert_eq!(
-                            limits_offset - cursors_offset,
-                            crate::util::constants::BYTES_IN_ADDRESS
-                                * (crate::policy::marksweepspace::native_ms::MAX_BIN + 1)
-                        );
+                        // `limits` follows `cursors`, and `nexts` follows `limits`, one word per bin.
+                        let array_bytes = crate::util::constants::BYTES_IN_ADDRESS
+                            * (crate::policy::marksweepspace::native_ms::MAX_BIN + 1);
+                        assert_eq!(limits_offset - cursors_offset, array_bytes);
+                        assert_eq!(nexts_offset - limits_offset, array_bytes);
                     }
                 }
                 // We provide no info for a large object allocator

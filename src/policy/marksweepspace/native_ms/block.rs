@@ -487,7 +487,7 @@ fn write_interval(start: Address, end: Address, cell_size: usize, next: Address)
 }
 
 /// Read the header of the interval starting at `start`, and return its end and the next interval.
-fn read_interval(start: Address, cell_size: usize) -> (Address, Address) {
+pub(crate) fn read_interval(start: Address, cell_size: usize) -> (Address, Address) {
     let word = unsafe { start.load::<usize>() };
     let next = unsafe { Address::from_usize(word & !INTERVAL_SINGLE_CELL) };
     let end = if word & INTERVAL_SINGLE_CELL != 0 {

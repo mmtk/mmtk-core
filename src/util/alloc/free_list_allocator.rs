@@ -19,7 +19,8 @@ pub fn free_list_size_class<VM: VMBinding>(size: usize, align: usize) -> (usize,
 /// A MiMalloc free list allocator
 ///
 /// Free cells are kept as intervals of adjacent cells. Each bin bumps through one interval,
-/// `[cursors[bin], limits[bin])`. See [`crate::util::alloc::AllocatorInfo::FreeList`].
+/// `[cursors[bin], limits[bin])`, and holds the rest of that block's intervals in `nexts[bin]`.
+/// See [`crate::util::alloc::AllocatorInfo::FreeList`].
 #[repr(C)]
 pub struct FreeListAllocator<VM: VMBinding> {
     /// [`VMThread`] associated with this allocator instance
@@ -28,6 +29,9 @@ pub struct FreeListAllocator<VM: VMBinding> {
     pub cursors: [Address; MI_BIN_FULL],
     /// Per bin: the end of the current interval.
     pub limits: [Address; MI_BIN_FULL],
+    /// Per bin: the interval to bump through after the current one, linked to those after it. Zero
+    /// when there is none. These intervals are not in their block's free list.
+    pub nexts: [Address; MI_BIN_FULL],
     space: &'static MarkSweepSpace<VM>,
     context: Arc<AllocatorContext<VM>>,
     /// blocks with free space
@@ -57,7 +61,8 @@ impl<VM: VMBinding> Allocator<VM> for FreeListAllocator<VM> {
         &self.context
     }
 
-    // Bump through the bin's current interval, or take the next interval and bump through that.
+    // Bump through the bin's current interval, or move on to the next one. Only when the bin holds
+    // no interval, look for another block.
     fn alloc(&mut self, size: usize, align: usize, offset: usize) -> Address {
         debug_assert!(
             size <= MAX_BIN_SIZE,
@@ -72,6 +77,10 @@ impl<VM: VMBinding> Allocator<VM> for FreeListAllocator<VM> {
         if cell + cell_size <= self.limits[bin] {
             self.cursors[bin] = cell + cell_size;
             crate::util::memory::zero(cell, cell_size);
+            return self.finish_alloc(cell, cell_size, size, align, offset);
+        }
+
+        if let Some(cell) = self.take_next_interval(bin, cell_size) {
             return self.finish_alloc(cell, cell_size, size, align, offset);
         }
 
@@ -156,6 +165,7 @@ impl<VM: VMBinding> FreeListAllocator<VM> {
             tls,
             cursors: [Address::ZERO; MI_BIN_FULL],
             limits: [Address::ZERO; MI_BIN_FULL],
+            nexts: [Address::ZERO; MI_BIN_FULL],
             space,
             context,
             available_blocks: new_empty_block_lists(),
@@ -184,8 +194,26 @@ impl<VM: VMBinding> FreeListAllocator<VM> {
         res
     }
 
-    /// Take the next interval from `block` and return its zeroed first cell. The rest becomes the
-    /// bin's bump region, or goes back to the block if `one_cell` is set (precise stress GC).
+    /// Make `nexts[bin]` the bin's bump region and return its zeroed first cell. This only reads the
+    /// interval's header, so a binding can inline it. See
+    /// [`crate::util::alloc::AllocatorInfo::FreeList`].
+    #[inline(always)]
+    fn take_next_interval(&mut self, bin: usize, cell_size: usize) -> Option<Address> {
+        let start = self.nexts[bin];
+        if start.is_zero() {
+            return None;
+        }
+        let (end, next) = read_interval(start, cell_size);
+        self.nexts[bin] = next;
+        self.cursors[bin] = start + cell_size;
+        self.limits[bin] = end;
+        crate::util::memory::zero(start, cell_size);
+        Some(start)
+    }
+
+    /// Take the first interval from `block` and return its zeroed first cell. The rest of the interval
+    /// becomes the bin's bump region, and the block's other intervals move to `nexts[bin]`. If
+    /// `one_cell` is set (precise stress GC), everything but the first cell stays in the block.
     fn take_interval(&mut self, block: Block, bin: usize, one_cell: bool) -> Option<Address> {
         let (start, end) = block.pop_interval()?;
         let cell_size = block.load_block_cell_size();
@@ -206,21 +234,29 @@ impl<VM: VMBinding> FreeListAllocator<VM> {
             self.return_interval(bin);
             self.cursors[bin] = start + cell_size;
             self.limits[bin] = end;
+            self.nexts[bin] = block.load_free_list();
+            block.store_free_list(Address::ZERO);
         }
         Some(start)
     }
 
-    /// Give the unused part of `bin`'s bump region back to its block.
+    /// Give the bin's unused intervals back to their block.
     fn return_interval(&mut self, bin: usize) {
         let (cursor, limit) = (self.cursors[bin], self.limits[bin]);
         self.cursors[bin] = Address::ZERO;
         self.limits[bin] = Address::ZERO;
+        let next = std::mem::replace(&mut self.nexts[bin], Address::ZERO);
+        if !next.is_zero() {
+            let block = Block::from_unaligned_address(next);
+            debug_assert!(!block.has_free_cells());
+            block.store_free_list(next);
+        }
         if cursor < limit {
             Block::from_unaligned_address(cursor).push_interval(cursor, limit);
         }
     }
 
-    /// Give every bump region back to its block. Called at the start of a GC's prepare and
+    /// Give every interval back to its block. Called at the start of a GC's prepare and
     /// release, so that sweeping, block release and allocate-black see every free cell.
     fn return_intervals(&mut self) {
         for bin in 0..MI_BIN_FULL {
