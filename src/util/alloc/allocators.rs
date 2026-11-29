@@ -204,8 +204,32 @@ pub enum AllocatorInfo {
         /// The byte offset from the mutator's pointer to the [`crate::util::alloc::bumpallocator::BumpPointer`].
         bump_pointer_offset: usize,
     },
+    /// A [`crate::util::alloc::free_list_allocator::FreeListAllocator`]: per size class (bin),
+    /// a bump region of free cells. To allocate `size` bytes with alignment `align`, a binding
+    /// picks `(bin, cell_size)` with
+    /// [`crate::util::alloc::free_list_allocator::free_list_size_class`] (usually when it generates
+    /// code), loads `cursor` and `limit` from the mutator at `cursors_offset + 8 * bin` and
+    /// `limits_offset + 8 * bin`, and if `cursor + cell_size <= limit` stores
+    /// `cursor + cell_size` back and uses the cell at `cursor`.
+    ///
+    /// Otherwise it loads `start` from `nexts_offset + 8 * bin`. If `start` is not zero, it is the
+    /// bin's next interval of free cells. The binding loads the word at `start`. The following
+    /// interval is that word with bit 0 cleared, and goes into `nexts`. The interval's end is
+    /// `start + cell_size` if bit 0 is set, and otherwise the word at `start + 8`. The binding
+    /// stores `start + cell_size` as the cursor and the end as the limit, and uses the cell at
+    /// `start`. It must read both words before it writes to the cell.
+    ///
+    /// If `start` is zero, the binding calls [`crate::memory_manager::alloc`]. The binding must zero
+    /// every cell it takes on a fast path.
+    FreeList {
+        /// The byte offset from the mutator's pointer to the allocator's `cursors` array.
+        cursors_offset: usize,
+        /// The byte offset from the mutator's pointer to the allocator's `limits` array.
+        limits_offset: usize,
+        /// The byte offset from the mutator's pointer to the allocator's `nexts` array.
+        nexts_offset: usize,
+    },
     /// This allocator uses a fastpath, but we haven't implemented it yet.
-    // FIXME: Add free-list fast-path
     Unimplemented,
     /// This allocator does not have a fastpath.
     #[default]
@@ -246,7 +270,11 @@ impl AllocatorInfo {
                 }
             }
 
-            AllocatorSelector::FreeList(_) => AllocatorInfo::Unimplemented,
+            AllocatorSelector::FreeList(_) => AllocatorInfo::FreeList {
+                cursors_offset: base_offset + offset_of!(FreeListAllocator<VM>, cursors),
+                limits_offset: base_offset + offset_of!(FreeListAllocator<VM>, limits),
+                nexts_offset: base_offset + offset_of!(FreeListAllocator<VM>, nexts),
+            },
             _ => AllocatorInfo::None,
         }
     }
