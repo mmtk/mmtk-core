@@ -84,8 +84,8 @@ impl<VM: VMBinding> MatureEvecRemSet<VM> {
                 mature_evac_remsets.push(Box::new(EvacuateMatureObjects::new(remset)));
             }
         }
-        for local in self.local_packets.iter() {
-            let buf = unsafe { &mut *local.get() };
+        for local_packets in &self.local_packets {
+            let buf = unsafe { &mut *local_packets.get() };
             if !buf.is_empty() {
                 let packets = std::mem::take(buf);
                 for p in packets {
