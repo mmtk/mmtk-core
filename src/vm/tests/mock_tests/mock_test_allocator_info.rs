@@ -31,7 +31,8 @@ pub fn test_allocator_info() {
                 | PlanSelector::OVC
                 | PlanSelector::ConcurrentImmix
                 | PlanSelector::StickyImmix
-                | PlanSelector::LXR => {
+                | PlanSelector::LXR
+                | PlanSelector::Regional => {
                     // These plans all use bump pointer allocator.
                     let AllocatorInfo::BumpPointer {
                         bump_pointer_offset,

@@ -20,7 +20,7 @@ use crate::vm::{ObjectModel, VMBinding};
 /// actually collect.
 pub struct ImmortalSpace<VM: VMBinding> {
     mark_state: MarkState,
-    common: CommonSpace<VM>,
+    pub(crate) common: CommonSpace<VM>,
     pr: MonotonePageResource<VM>,
 }
 
@@ -32,7 +32,7 @@ impl<VM: VMBinding> SFT for ImmortalSpace<VM> {
         true
     }
     fn is_reachable(&self, object: ObjectReference) -> bool {
-        self.mark_state.is_marked::<VM>(object)
+        self.common.is_uncollected() || self.mark_state.is_marked::<VM>(object)
     }
     #[cfg(feature = "object_pinning")]
     fn pin_object(&self, _object: ObjectReference) -> bool {
@@ -56,6 +56,10 @@ impl<VM: VMBinding> SFT for ImmortalSpace<VM> {
     fn initialize_object_metadata(&self, object: ObjectReference, bytes: usize) {
         self.mark_state
             .on_object_metadata_initialization::<VM>(object);
+        self.common.on_new_common_object(object);
+        if self.should_allocate_as_live() {
+            self.mark_state.test_and_mark::<VM>(object);
+        }
         if self.common.unlog_allocated_object {
             VM::VMObjectModel::GLOBAL_LOG_BIT_SPEC.mark_as_unlogged::<VM>(object, Ordering::SeqCst);
             if self.common.needs_field_log_bit {
@@ -195,6 +199,15 @@ impl<VM: VMBinding> ImmortalSpace<VM> {
 
     pub fn release(&mut self) {
         self.mark_state.on_global_release::<VM>();
+    }
+
+    /// Clears VO bits of unmarked objects after a full trace. Their slots may point to reused
+    /// memory.
+    #[cfg(feature = "vo_bit")]
+    pub fn scrub_dead_objects(&self) {
+        for (start, size) in self.pr.iterate_allocated_regions() {
+            crate::util::metadata::vo_bit::and_vo_bit_with_mark_bit::<VM>(start, size);
+        }
     }
 
     pub fn trace_object<Q: ObjectQueue>(

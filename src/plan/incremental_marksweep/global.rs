@@ -228,7 +228,7 @@ impl<VM: VMBinding> Plan for IncrementalMarkSweep<VM> {
                 );
                 self.schedule_final_mark_tail(scheduler);
             }
-            Pause::RefCount => unreachable!(),
+            Pause::RefCount | Pause::Nursery => unreachable!(),
         }
     }
 
@@ -297,7 +297,7 @@ impl<VM: VMBinding> Plan for IncrementalMarkSweep<VM> {
             }
             Pause::InitialMark | Pause::Increment => self.deadline.arm(slice),
             Pause::FinalMark | Pause::Full => self.begin_final_mark(),
-            Pause::RefCount => unreachable!(),
+            Pause::RefCount | Pause::Nursery => unreachable!(),
         }
         if matches!(pause, Pause::Full | Pause::InitialMark) {
             mmtk.gc_trigger.policy.on_gc_start(mmtk);
@@ -348,7 +348,7 @@ impl<VM: VMBinding> Plan for IncrementalMarkSweep<VM> {
                 self.rearm_trigger();
                 mmtk.gc_trigger.policy.on_gc_end(mmtk);
             }
-            Pause::RefCount => unreachable!(),
+            Pause::RefCount | Pause::Nursery => unreachable!(),
         }
         self.deadline.disarm();
         self.timer.on_pause_end();

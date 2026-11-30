@@ -53,6 +53,7 @@ mod markcompact;
 mod marksweep;
 mod nogc;
 mod pageprotect;
+pub(crate) mod regional;
 mod semispace;
 
 pub(crate) use generational::global::is_nursery_gc;
@@ -61,6 +62,8 @@ pub(crate) use generational::global::GenerationalPlan;
 // Expose plan constraints as public. Though a binding can get them from plan.constraints(),
 // it is possible for performance reasons that they want the constraints as constants.
 
+/// Regional card table, for inlined barriers.
+pub use crate::policy::regionspace::cards as regional_cards;
 pub use generational::copying::GENCOPY_CONSTRAINTS;
 pub use generational::immix::GENIMMIX_CONSTRAINTS;
 pub use immix::IMMIX_CONSTRAINTS;
@@ -69,5 +72,6 @@ pub use markcompact::LISP2_CONSTRAINTS;
 pub use marksweep::MS_CONSTRAINTS;
 pub use nogc::NOGC_CONSTRAINTS;
 pub use pageprotect::PP_CONSTRAINTS;
+pub use regional::{REGIONAL_CONSTRAINTS, REGIONAL_SATB_CONSTRAINTS};
 pub use semispace::SS_CONSTRAINTS;
 pub use sticky::immix::STICKY_IMMIX_CONSTRAINTS;

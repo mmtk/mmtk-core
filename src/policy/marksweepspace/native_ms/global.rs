@@ -192,7 +192,8 @@ impl<VM: VMBinding> SFT for MarkSweepSpace<VM> {
     }
 
     fn is_live(&self, object: crate::util::ObjectReference) -> bool {
-        VM::VMObjectModel::LOCAL_MARK_BIT_SPEC.is_marked::<VM>(object, Ordering::SeqCst)
+        self.common.is_uncollected()
+            || VM::VMObjectModel::LOCAL_MARK_BIT_SPEC.is_marked::<VM>(object, Ordering::SeqCst)
     }
 
     #[cfg(feature = "object_pinning")]
@@ -222,11 +223,15 @@ impl<VM: VMBinding> SFT for MarkSweepSpace<VM> {
     fn initialize_object_metadata(&self, object: crate::util::ObjectReference, _bytes: usize) {
         #[cfg(feature = "vo_bit")]
         crate::util::metadata::vo_bit::set_vo_bit(object);
+        self.common.on_new_common_object(object);
         // Incremental/concurrent plans (IncrementalMarkSweep) allocate objects black while
         // marking.
         if self.should_allocate_as_live() {
             VM::VMObjectModel::LOCAL_MARK_BIT_SPEC.mark::<VM>(object, Ordering::SeqCst);
             Block::containing(object).set_state(BlockState::Marked);
+        }
+        if self.common.unlog_allocated_nonmoving {
+            VM::VMObjectModel::GLOBAL_LOG_BIT_SPEC.mark_as_unlogged::<VM>(object, Ordering::SeqCst);
         }
     }
 

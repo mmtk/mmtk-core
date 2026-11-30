@@ -54,6 +54,8 @@ pub enum PlanSelector {
     LXR,
     /// Concurrent non-moving immix using SATB
     ConcurrentImmix,
+    /// Region-based collector with copying partial collections and concurrent marking.
+    Regional,
     /// Non-moving mark-sweep with time-sliced incremental SATB marking scheduled to meet a target
     /// mutator utilization. A port of OpenJ9's `metronome` GC policy.
     IncrementalMarkSweep,
@@ -1040,6 +1042,30 @@ options! {
     /// work packet and buys little; the chain only gets long enough to matter further down. Zero
     /// considers every generation.
     lxr_min_packet_split_depth: usize               [always_valid] = 16,
+    // Regional
+    //
+    // Maximum region age. Regions age by one per partial collection survived.
+    regional_max_age: usize                         [|v: &usize| *v >= 2 && *v <= 63] = 24,
+    /// Every partial collection collects regions up to this age.
+    regional_young_max_age: usize                 [|v: &usize| *v <= 8] = 1,
+    /// Minimum nursery size, percent of maximum heap.
+    regional_nursery_min_percent: usize                [|v: &usize| *v >= 1 && *v <= 90] = 25,
+    /// Maximum nursery size, percent of maximum heap.
+    regional_nursery_max_percent: usize                [|v: &usize| *v >= 1 && *v <= 90] = 75,
+    /// Old regions added to a partial collection for their free memory, percent of young regions.
+    regional_dcss_budget_percent: usize             [|v: &usize| *v <= 100] = 7,
+    /// Old regions added to sample other ages' survival rates, percent of young regions.
+    regional_core_sampling_percent: usize           [|v: &usize| *v <= 100] = 3,
+    /// Minimum expected free percentage for collecting an old region.
+    regional_fragmentation_target_percent: usize    [|v: &usize| *v <= 100] = 5,
+    /// Soft pause limit in milliseconds. Longer pauses shrink the nursery.
+    regional_target_pause_millis: usize             [|v: &usize| *v >= 1] = 200,
+    /// Use `BarrierSelector::SATBBarrier` instead of card marking. Needs a side log bit.
+    regional_satb_barrier: bool                     [always_valid] = false,
+    /// Mark concurrently between pauses.
+    regional_concurrent_gmp: bool                   [always_valid] = true,
+    /// Percent of free memory to leave unused when a global mark ends.
+    regional_kickoff_headroom_percent: usize        [|v: &usize| *v <= 50] = 2,
     /// GC quantum length in microseconds, defaults to 3000.
     incremental_marksweep_beat_us: usize                    [|v: &usize| *v >= 100] = 3000,
     /// Utilization window in microseconds. 0 = 20 x beat, defaults to 60000.

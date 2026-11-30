@@ -534,6 +534,10 @@ pub struct CommonSpace<VM: VMBinding> {
     pub needs_field_log_bit: bool,
     pub unlog_allocated_object: bool,
     pub unlog_traced_object: bool,
+    /// `unlog_allocated_object` for the non-moving space.
+    pub unlog_allocated_nonmoving: bool,
+    /// Dirty the card of new objects, to find references stored without a barrier.
+    pub dirty_card_of_new_objects: bool,
 
     /// A lock used during acquire() to make sure only one thread can allocate.
     pub acquire_lock: Mutex<()>,
@@ -543,6 +547,9 @@ pub struct CommonSpace<VM: VMBinding> {
     pub options: Arc<Options>,
 
     pub allocate_as_live: AtomicBool,
+
+    /// This GC doesn't trace the space, so all its objects are live.
+    pub uncollected: AtomicBool,
 
     p: PhantomData<VM>,
 }
@@ -592,6 +599,19 @@ impl<'a, VM: VMBinding> PlanCreateSpaceArgs<'a, VM> {
 }
 
 impl<VM: VMBinding> CommonSpace<VM> {
+    /// Called when a space initializes object metadata.
+    pub(crate) fn on_new_common_object(&self, object: ObjectReference) {
+        if self.dirty_card_of_new_objects {
+            crate::policy::regionspace::cards::dirty_object(object);
+        }
+    }
+
+    /// See [`CommonSpace::uncollected`].
+    #[inline(always)]
+    pub fn is_uncollected(&self) -> bool {
+        self.uncollected.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn new(args: PolicyCreateSpaceArgs<VM>) -> Self {
         let mut rtn = CommonSpace {
             name: args.plan_args.name,
@@ -611,6 +631,8 @@ impl<VM: VMBinding> CommonSpace<VM> {
             needs_field_log_bit: args.plan_args.constraints.needs_field_log_bit,
             unlog_allocated_object: args.plan_args.unlog_allocated_object,
             unlog_traced_object: args.plan_args.unlog_traced_object,
+            unlog_allocated_nonmoving: false,
+            dirty_card_of_new_objects: false,
             gc_trigger: args.plan_args.gc_trigger.clone(),
             metadata: SideMetadataContext {
                 global: args.plan_args.global_side_metadata_specs,
@@ -620,6 +642,7 @@ impl<VM: VMBinding> CommonSpace<VM> {
             global_state: args.plan_args.global_state,
             options: args.plan_args.options.clone(),
             allocate_as_live: AtomicBool::new(false),
+            uncollected: AtomicBool::new(false),
             p: PhantomData,
         };
 

@@ -26,6 +26,9 @@ pub enum BarrierSelector {
     /// Object remembering pre-write barrier with weak reference loading barrier.
     // TODO: We might be able to generalize this to object remembering pre-write barrier.
     SATBBarrier,
+    /// Card-marking post-write barrier. The fast path stores 3 into `REGIONAL_CARD_TABLE` for the
+    /// source of every non-null reference store.
+    CardMarkingBarrier,
 }
 
 impl BarrierSelector {
@@ -411,7 +414,6 @@ impl<S: BarrierSemantics> Barrier<S::VM> for SATBBarrier<S> {
         _slot: <S::VM as VMBinding>::VMSlot,
         _target: Option<ObjectReference>,
     ) {
-        unimplemented!()
     }
 
     fn object_reference_write_slow(
@@ -437,6 +439,72 @@ impl<S: BarrierSemantics> Barrier<S::VM> for SATBBarrier<S> {
         _src: <S::VM as VMBinding>::VMMemorySlice,
         _dst: <S::VM as VMBinding>::VMMemorySlice,
     ) {
-        unimplemented!()
+    }
+}
+
+/// Post-write object barrier that maintains incremental update for
+/// [regional](crate::plan::regional).
+pub struct CardMarkingBarrier<S: BarrierSemantics> {
+    semantics: S,
+}
+
+impl<S: BarrierSemantics> CardMarkingBarrier<S> {
+    pub fn new(semantics: S) -> Self {
+        Self { semantics }
+    }
+}
+
+impl<S: BarrierSemantics> Barrier<S::VM> for CardMarkingBarrier<S> {
+    fn flush(&mut self) {
+        self.semantics.flush();
+    }
+
+    fn object_reference_write_pre(
+        &mut self,
+        _src: ObjectReference,
+        _slot: <S::VM as VMBinding>::VMSlot,
+        _target: Option<ObjectReference>,
+    ) {
+    }
+
+    fn object_reference_write_post(
+        &mut self,
+        src: ObjectReference,
+        slot: <S::VM as VMBinding>::VMSlot,
+        target: Option<ObjectReference>,
+    ) {
+        if target.is_some() {
+            self.semantics
+                .object_reference_write_slow(src, slot, target);
+        }
+    }
+
+    fn object_reference_write_slow(
+        &mut self,
+        src: ObjectReference,
+        slot: <S::VM as VMBinding>::VMSlot,
+        target: Option<ObjectReference>,
+    ) {
+        self.semantics
+            .object_reference_write_slow(src, slot, target);
+    }
+
+    fn memory_region_copy_pre(
+        &mut self,
+        _src: <S::VM as VMBinding>::VMMemorySlice,
+        _dst: <S::VM as VMBinding>::VMMemorySlice,
+    ) {
+    }
+
+    fn memory_region_copy_post(
+        &mut self,
+        src: <S::VM as VMBinding>::VMMemorySlice,
+        dst: <S::VM as VMBinding>::VMMemorySlice,
+    ) {
+        self.semantics.memory_region_copy_slow(src, dst);
+    }
+
+    fn object_probable_write(&mut self, obj: ObjectReference) {
+        self.semantics.object_probable_write_slow(obj);
     }
 }

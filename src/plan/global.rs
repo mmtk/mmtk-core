@@ -65,6 +65,9 @@ pub fn create_mutator<VM: VMBinding>(
             crate::plan::concurrent::immix::mutator::create_concurrent_immix_mutator(tls, mmtk)
         }
         PlanSelector::OVC => crate::plan::markcompact::ovc::mutator::create_ovc_mutator(tls, mmtk),
+        PlanSelector::Regional => {
+            crate::plan::regional::mutator::create_regional_mutator(tls, mmtk)
+        }
         PlanSelector::IncrementalMarkSweep => {
             crate::plan::incremental_marksweep::mutator::create_incremental_marksweep_mutator(
                 tls, mmtk,
@@ -117,6 +120,9 @@ pub fn create_plan<VM: VMBinding>(
         }
         PlanSelector::OVC => {
             Box::new(crate::plan::markcompact::ovc::OVC::new(args)) as Box<dyn Plan<VM = VM>>
+        }
+        PlanSelector::Regional => {
+            Box::new(crate::plan::regional::Regional::new(args)) as Box<dyn Plan<VM = VM>>
         }
         PlanSelector::IncrementalMarkSweep => {
             Box::new(crate::plan::incremental_marksweep::IncrementalMarkSweep::new(args))
@@ -864,6 +870,26 @@ impl<VM: VMBinding> CommonPlan<VM> {
         self.base.on_pause_end(tls);
     }
 
+    /// Makes the common spaces dirty the card of every new object. With `unlog`, new objects are
+    /// also unlogged.
+    pub(crate) fn remember_new_objects(&mut self, unlog: bool) {
+        let mark = |c: &mut crate::policy::space::CommonSpace<VM>| {
+            c.dirty_card_of_new_objects = true;
+            c.unlog_allocated_object |= unlog;
+        };
+        mark(&mut self.immortal.common);
+        mark(&mut self.los.common);
+        mark(&mut self.nonmoving.common);
+        self.nonmoving.common.unlog_allocated_nonmoving = unlog;
+        #[cfg(feature = "code_space")]
+        {
+            mark(&mut self.base.code_space.common);
+            mark(&mut self.base.code_lo_space.common);
+        }
+        #[cfg(feature = "ro_space")]
+        mark(&mut self.base.ro_space.common);
+    }
+
     pub fn get_immortal(&self) -> &ImmortalSpace<VM> {
         &self.immortal
     }
@@ -892,6 +918,29 @@ impl<VM: VMBinding> CommonPlan<VM> {
                 )
             }
         }
+    }
+
+    /// Sets whether the current GC skips these spaces. See
+    /// [`crate::policy::space::CommonSpace::uncollected`].
+    pub(crate) fn set_uncollected(&self, uncollected: bool) {
+        self.for_each_space(&mut |s: &dyn Space<VM>| {
+            s.common()
+                .uncollected
+                .store(uncollected, std::sync::atomic::Ordering::SeqCst)
+        });
+    }
+
+    /// See [`crate::policy::immortalspace::ImmortalSpace::scrub_dead_objects`].
+    #[cfg(feature = "vo_bit")]
+    pub(crate) fn scrub_dead_immortal_objects(&self) {
+        self.immortal.scrub_dead_objects();
+        #[cfg(feature = "code_space")]
+        {
+            self.base.code_space.scrub_dead_objects();
+            self.base.code_lo_space.scrub_dead_objects();
+        }
+        #[cfg(feature = "ro_space")]
+        self.base.ro_space.scrub_dead_objects();
     }
 
     #[allow(clippy::needless_return)]

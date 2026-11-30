@@ -39,6 +39,14 @@ find ./src ./tests -type f -name "mock_test_*" | while read -r file; do
     # Run the test with each plan it needs.
     for MMTK_PLAN in $PLANS; do
         if [[ $MMTK_PLAN == IncrementalMarkSweep && $FEATURES != *eager_sweeping* ]]; then continue; fi
+        if [[ $MMTK_PLAN == Regional && $FEATURES != *vo_bit* ]]; then continue; fi
+        if [[ $MMTK_PLAN == Regional ]]; then
+            case $t in
+                mock_test_conservatism|mock_test_gc|mock_test_allocate_nonmoving|\
+                mock_test_is_in_mmtk_spaces|mock_test_allocate_align_offset|\
+                mock_test_debug_get_object_info|mock_test_vm_layout_*) continue ;;
+            esac
+        fi
         env MMTK_PLAN=$MMTK_PLAN cargo test --features mock_test,"$FEATURES" -- $t;
     done
 done
