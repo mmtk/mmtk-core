@@ -46,6 +46,7 @@ mod sticky;
 
 mod concurrent;
 pub use concurrent::{ConcurrentPlan, Pause};
+pub(crate) mod congenimmix;
 mod immix;
 mod incremental_marksweep;
 mod lxr;
@@ -61,6 +62,7 @@ pub(crate) use generational::global::GenerationalPlan;
 // Expose plan constraints as public. Though a binding can get them from plan.constraints(),
 // it is possible for performance reasons that they want the constraints as constants.
 
+pub use congenimmix::CONCURRENT_GEN_IMMIX_CONSTRAINTS;
 pub use generational::copying::GENCOPY_CONSTRAINTS;
 pub use generational::immix::GENIMMIX_CONSTRAINTS;
 pub use immix::IMMIX_CONSTRAINTS;

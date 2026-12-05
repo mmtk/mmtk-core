@@ -70,6 +70,9 @@ pub fn create_mutator<VM: VMBinding>(
                 tls, mmtk,
             )
         }
+        PlanSelector::ConcurrentGenImmix => {
+            crate::plan::congenimmix::mutator::create_congenimmix_mutator(tls, mmtk)
+        }
     })
 }
 
@@ -120,6 +123,10 @@ pub fn create_plan<VM: VMBinding>(
         }
         PlanSelector::IncrementalMarkSweep => {
             Box::new(crate::plan::incremental_marksweep::IncrementalMarkSweep::new(args))
+                as Box<dyn Plan<VM = VM>>
+        }
+        PlanSelector::ConcurrentGenImmix => {
+            Box::new(crate::plan::congenimmix::ConcurrentGenImmix::new(args))
                 as Box<dyn Plan<VM = VM>>
         }
     }

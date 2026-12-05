@@ -7,6 +7,7 @@ use crate::policy::space::{CommonSpace, Space};
 use crate::scheduler::GCWorker;
 use crate::util::alloc::allocator::AllocatorContext;
 use crate::util::heap::{MonotonePageResource, PageResource};
+use crate::util::metadata::side_metadata::SideMetadataSpec;
 use crate::util::metadata::{extract_side_metadata, MetadataSpec};
 use crate::util::object_enum::ObjectEnumerator;
 use crate::util::object_forwarding;
@@ -22,6 +23,8 @@ pub struct CopySpace<VM: VMBinding> {
     common: CommonSpace<VM>,
     pr: MonotonePageResource<VM>,
     from_space: AtomicBool,
+    /// Plan-owned side metadata, cleared with the forwarding bits on release.
+    extra_local_specs: Vec<SideMetadataSpec>,
 }
 
 impl<VM: VMBinding> SFT for CopySpace<VM> {
@@ -181,16 +184,22 @@ impl<VM: VMBinding> crate::policy::gc_work::PolicyTraceObject<VM> for CopySpace<
 
 impl<VM: VMBinding> CopySpace<VM> {
     pub fn new(args: crate::policy::space::PlanCreateSpaceArgs<VM>, from_space: bool) -> Self {
+        Self::new_with_local_specs(args, from_space, vec![])
+    }
+
+    pub fn new_with_local_specs(
+        args: crate::policy::space::PlanCreateSpaceArgs<VM>,
+        from_space: bool,
+        extra_local_specs: Vec<SideMetadataSpec>,
+    ) -> Self {
         let vm_map = args.vm_map;
         let is_discontiguous = args.vmrequest.is_discontiguous();
-        let common = CommonSpace::new(args.into_policy_args(
-            true,
-            false,
-            extract_side_metadata(&[
-                *VM::VMObjectModel::LOCAL_FORWARDING_BITS_SPEC,
-                *VM::VMObjectModel::LOCAL_FORWARDING_POINTER_SPEC,
-            ]),
-        ));
+        let mut local_specs = extract_side_metadata(&[
+            *VM::VMObjectModel::LOCAL_FORWARDING_BITS_SPEC,
+            *VM::VMObjectModel::LOCAL_FORWARDING_POINTER_SPEC,
+        ]);
+        local_specs.extend(extra_local_specs.iter().copied());
+        let common = CommonSpace::new(args.into_policy_args(true, false, local_specs));
         CopySpace {
             pr: if is_discontiguous {
                 MonotonePageResource::new_discontiguous(vm_map)
@@ -199,6 +208,7 @@ impl<VM: VMBinding> CopySpace<VM> {
             },
             common,
             from_space: AtomicBool::new(from_space),
+            extra_local_specs,
         }
     }
 
@@ -218,12 +228,22 @@ impl<VM: VMBinding> CopySpace<VM> {
             // Clear VO bits because all objects in the space are dead.
             #[cfg(feature = "vo_bit")]
             crate::util::metadata::vo_bit::bzero_vo_bit(start, size);
+
+            for spec in self.extra_local_specs.iter() {
+                spec.bzero_metadata(start, size);
+            }
         }
 
         unsafe {
             self.pr.reset();
         }
         self.from_space.store(false, Ordering::SeqCst);
+    }
+
+    pub fn bzero_metadata(&self, spec: &SideMetadataSpec) {
+        for (start, size) in self.pr.iterate_allocated_regions() {
+            spec.bzero_metadata(start, size);
+        }
     }
 
     fn is_from_space(&self) -> bool {
@@ -282,6 +302,45 @@ impl<VM: VMBinding> CopySpace<VM> {
             trace!("Copied [{:?} -> {:?}]", object, new_object);
             new_object
         }
+    }
+
+    /// Like [`Self::trace_object`], but the copy semantics are chosen per object.
+    ///
+    /// `choose` is called once, by the thread that wins the race to forward `object`.
+    /// `after_copy(old, new, semantics)` is called after the copy and before the forwarding
+    /// pointer is published, so other threads that see the forwarded state also see any
+    /// metadata it writes.
+    pub fn trace_object_with<Q: ObjectQueue>(
+        &self,
+        queue: &mut Q,
+        object: ObjectReference,
+        worker: &mut GCWorker<VM>,
+        choose: impl FnOnce(ObjectReference) -> CopySemantics,
+        after_copy: impl FnOnce(ObjectReference, ObjectReference, CopySemantics),
+    ) -> ObjectReference {
+        if !self.is_from_space() {
+            return object;
+        }
+        let forwarding_status = object_forwarding::attempt_to_forward::<VM>(object);
+        if object_forwarding::state_is_forwarded_or_being_forwarded(forwarding_status) {
+            return object_forwarding::spin_and_get_forwarded_object::<VM>(
+                object,
+                forwarding_status,
+            );
+        }
+        let semantics = choose(object);
+        let new_object = object_forwarding::forward_object::<VM>(
+            object,
+            semantics,
+            worker.get_copy_context_mut(),
+            |new_object| {
+                #[cfg(feature = "vo_bit")]
+                crate::util::metadata::vo_bit::set_vo_bit(new_object);
+                after_copy(object, new_object, semantics);
+            },
+        );
+        queue.enqueue(new_object);
+        new_object
     }
 
     #[allow(dead_code)] // Only used with certain features (such as sanity)

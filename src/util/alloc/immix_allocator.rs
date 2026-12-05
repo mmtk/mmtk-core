@@ -280,6 +280,12 @@ impl<VM: VMBinding> ImmixAllocator<VM> {
                         );
                     }
                 }
+                if !self.copy && self.immix_space().should_allocate_logged() {
+                    VM::VMObjectModel::GLOBAL_LOG_BIT_SPEC.bulk_mark_as_logged(
+                        start_line.start(),
+                        end_line.start() - start_line.start(),
+                    );
+                }
                 return true;
             } else {
                 // No more recyclable lines. Set the hole-searching cursor to None.
@@ -332,6 +338,10 @@ impl<VM: VMBinding> ImmixAllocator<VM> {
                                 .bulk_mark_as_logged(block.start(), Block::BYTES);
                         }
                     }
+                }
+                if !self.copy && self.immix_space().should_allocate_logged() {
+                    VM::VMObjectModel::GLOBAL_LOG_BIT_SPEC
+                        .bulk_mark_as_logged(block.start(), Block::BYTES);
                 }
                 if self.request_for_large {
                     self.large_bump_pointer.cursor = block.start();

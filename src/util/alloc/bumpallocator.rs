@@ -213,6 +213,10 @@ impl<VM: VMBinding> BumpAllocator<VM> {
                 block_size,
                 acquired_start
             );
+            if self.space.should_allocate_logged() {
+                <VM::VMObjectModel as crate::vm::ObjectModel<VM>>::GLOBAL_LOG_BIT_SPEC
+                    .bulk_mark_as_logged(acquired_start, block_size);
+            }
             if !stress_test {
                 self.set_limit(acquired_start, acquired_start + block_size);
                 self.alloc(size, align, offset)
