@@ -1,5 +1,4 @@
 // GITHUB-CI: MMTK_PLAN=Regional
-// GITHUB-CI: FEATURES=vo_bit
 
 //! Concurrent GMP. See `gmp_test`.
 

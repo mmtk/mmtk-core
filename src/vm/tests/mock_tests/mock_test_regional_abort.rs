@@ -1,5 +1,4 @@
 // GITHUB-CI: MMTK_PLAN=Regional
-// GITHUB-CI: FEATURES=vo_bit
 
 //! Copy-forward aborts must keep the graph intact, and the heap must recover.
 //!

@@ -1,7 +1,6 @@
 // GITHUB-CI: MMTK_PLAN=Regional
-// GITHUB-CI: FEATURES=vo_bit
 
-//! PGCs with card marking. See `pgc_test`.
+//! PGCs with card marking (`regional_cards`), or SATB without it. See `pgc_test`.
 
 use super::mock_test_prelude::*;
 use super::regional_test_heap::*;

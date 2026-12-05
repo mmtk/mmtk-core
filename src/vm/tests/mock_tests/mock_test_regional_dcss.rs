@@ -1,5 +1,4 @@
 // GITHUB-CI: MMTK_PLAN=Regional
-// GITHUB-CI: FEATURES=vo_bit
 
 //! After a GMP, defragmentation evacuates sparse old regions and keeps dense ones. One sparse
 //! region per age may stay.

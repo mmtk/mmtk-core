@@ -1,5 +1,4 @@
 // GITHUB-CI: MMTK_PLAN=Regional
-// GITHUB-CI: FEATURES=vo_bit
 
 //! Copy-forward fills holes in old regions after a global mark.
 

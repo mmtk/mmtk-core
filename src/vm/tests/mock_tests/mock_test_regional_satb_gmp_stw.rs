@@ -1,5 +1,4 @@
 // GITHUB-CI: MMTK_PLAN=Regional
-// GITHUB-CI: FEATURES=vo_bit
 
 //! Stop-the-world GMP with SATB. See `gmp_test`.
 

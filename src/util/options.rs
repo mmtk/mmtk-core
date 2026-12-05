@@ -1060,7 +1060,8 @@ options! {
     regional_fragmentation_target_percent: usize    [|v: &usize| *v <= 100] = 5,
     /// Soft pause limit in milliseconds. Longer pauses shrink the nursery.
     regional_target_pause_millis: usize             [|v: &usize| *v >= 1] = 200,
-    /// Use `BarrierSelector::SATBBarrier` instead of card marking. Needs a side log bit.
+    /// Use `BarrierSelector::SATBBarrier` instead of card marking. Needs a side log bit. Only
+    /// read with the `regional_cards` feature; without it Regional always uses SATB.
     regional_satb_barrier: bool                     [always_valid] = false,
     /// Mark concurrently between pauses.
     regional_concurrent_gmp: bool                   [always_valid] = true,

@@ -1,10 +1,11 @@
 //! Barriers for the Regional plan. Both dirty cards for partial collections.
 //!
-//! * [`RegionalCardSemantics`] marks cards on every reference store. The global mark rescans dirty
-//!   cards before it ends.
-//! * [`RegionalSatbSemantics`] records an object's references and dirties its card on the first
-//!   store while its unlog bit is set. The collector sets the bit again when it scans the card or
-//!   copies the object.
+//! * [`RegionalCardSemantics`] (`regional_cards` only) marks cards on every reference store. The
+//!   global mark rescans dirty cards before it ends.
+//! * [`RegionalSatbSemantics`] logs an object on the first store while its unlog bit is set: it
+//!   records the old references during a global mark, gives the object its object bit and dirties
+//!   its card. The collector sets the unlog bit again when it scans or copies the object. Without
+//!   `regional_cards` this is the only barrier.
 use super::Regional;
 use crate::plan::barriers::BarrierSemantics;
 use crate::plan::VectorQueue;
@@ -13,6 +14,7 @@ use crate::util::{ObjectReference, VMMutatorThread};
 use crate::vm::slot::{MemorySlice, Slot};
 use crate::vm::VMBinding;
 use crate::MMTK;
+#[cfg(feature = "regional_cards")]
 use std::marker::PhantomData;
 use std::sync::atomic::Ordering;
 
@@ -32,14 +34,17 @@ fn owner<VM: VMBinding>(dst: &VM::VMMemorySlice) -> Option<ObjectReference> {
 }
 
 /// Dirties the card of the source object.
+#[cfg(feature = "regional_cards")]
 pub struct RegionalCardSemantics<VM: VMBinding>(PhantomData<VM>);
 
+#[cfg(feature = "regional_cards")]
 impl<VM: VMBinding> RegionalCardSemantics<VM> {
     pub fn new() -> Self {
         Self(PhantomData)
     }
 }
 
+#[cfg(feature = "regional_cards")]
 impl<VM: VMBinding> BarrierSemantics for RegionalCardSemantics<VM> {
     type VM = VM;
 
@@ -100,7 +105,7 @@ impl<VM: VMBinding> RegionalSatbSemantics<VM> {
                 self.enqueue(o);
             }
         }
-        cards::set_bits(src.to_raw_address(), cards::PGC_DIRTY);
+        cards::log_object(src);
         Self::UNLOG_BIT_SPEC.store_atomic::<VM, u8>(src, 0, None, Ordering::SeqCst);
     }
 }

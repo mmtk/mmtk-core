@@ -69,25 +69,15 @@ mod mock_test_malloc_ms;
 mod mock_test_mmtk_julia_pr_143;
 #[cfg(feature = "nogc_lock_free")]
 mod mock_test_nogc_lock_free;
-#[cfg(feature = "vo_bit")]
 mod mock_test_regional_abort;
-#[cfg(feature = "vo_bit")]
 mod mock_test_regional_dcss;
-#[cfg(feature = "vo_bit")]
 mod mock_test_regional_gmp_concurrent;
-#[cfg(feature = "vo_bit")]
 mod mock_test_regional_gmp_finalizer;
-#[cfg(feature = "vo_bit")]
 mod mock_test_regional_gmp_stw;
-#[cfg(feature = "vo_bit")]
 mod mock_test_regional_holes;
-#[cfg(feature = "vo_bit")]
 mod mock_test_regional_pgc;
-#[cfg(feature = "vo_bit")]
 mod mock_test_regional_satb_gmp_concurrent;
-#[cfg(feature = "vo_bit")]
 mod mock_test_regional_satb_gmp_stw;
-#[cfg(feature = "vo_bit")]
 mod mock_test_regional_satb_pgc;
 mod mock_test_shutdown;
 mod mock_test_side_metadata_gc;
@@ -100,7 +90,6 @@ mod mock_test_vm_layout_default;
 mod mock_test_vm_layout_heap_start;
 mod mock_test_vm_layout_log_address_space;
 mod mock_test_wait_for_no_collection_in_progress;
-#[cfg(feature = "vo_bit")]
 mod regional_test_heap;
 
 mod mock_test_doc_avoid_resolving_allocator;

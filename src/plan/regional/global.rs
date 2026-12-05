@@ -39,7 +39,7 @@ pub struct Regional<VM: VMBinding> {
     #[parent]
     pub common: CommonPlan<VM>,
 
-    /// Use the SATB barrier instead of card marking.
+    /// Use the SATB barrier instead of card marking. Always set without `regional_cards`.
     pub(super) satb: bool,
     /// The mark ran out of work. With SATB it can now end.
     pub(super) gmp_exhausted: AtomicBool,
@@ -249,12 +249,12 @@ impl<VM: VMBinding> Plan for Regional<VM> {
 
                 // New nursery regions are implicitly live for this mark.
                 self.regions.reset_nursery();
-                let mut e = crate::util::object_enum::ClosureObjectEnumerator::<_, VM>::new(
-                    |o: ObjectReference| {
+                if !self.satb {
+                    let mut e = cards::ObjectBitEnumerator(|o: ObjectReference| {
                         cards::clear_bits(cards::card_start(o.to_raw_address()), cards::GMP_DIRTY)
-                    },
-                );
-                enumerate_common_spaces(self, &mut e);
+                    });
+                    enumerate_common_spaces(self, &mut e);
+                }
                 self.common.prepare(tls, true);
             }
             Pause::FinalMark => {
@@ -273,6 +273,7 @@ impl<VM: VMBinding> Plan for Regional<VM> {
             Pause::FinalMark => {
                 debug_assert!(self.gmp_unmarked.is_empty() && self.gmp_gray.is_empty());
                 self.schedule_gmp_sweep();
+                self.clear_dead_common_object_bits();
                 self.common.release(tls, true);
                 #[cfg(feature = "vo_bit")]
                 self.common.scrub_dead_immortal_objects();
@@ -486,19 +487,22 @@ impl<VM: VMBinding> ConcurrentPlan for Regional<VM> {
 
 impl<VM: VMBinding> Regional<VM> {
     pub fn new(args: CreateGeneralPlanArgs<VM>) -> Self {
-        if !cfg!(feature = "vo_bit") {
-            panic!(
-                "Regional requires the `vo_bit` Cargo feature (card scanning finds objects via VO bits)"
-            );
-        }
-
         let options = args.options.clone();
-        let satb = *options.regional_satb_barrier;
+        // Without card marking, unlogged objects are found through their object bits, and stores
+        // into new objects aren't seen. Only a snapshot mark tolerates that.
+        let satb = !cfg!(feature = "regional_cards") || *options.regional_satb_barrier;
         assert!(
             !satb || VM::VMObjectModel::GLOBAL_LOG_BIT_SPEC.is_on_side(),
             "Regional's snapshot barrier sets log bits in bulk and needs them on the side"
         );
+        #[cfg(not(feature = "regional_cards"))]
+        assert!(
+            VM::VMObjectModel::LOCAL_MARK_BIT_SPEC.is_on_side(),
+            "Regional finds marked objects through side mark bits without `regional_cards`"
+        );
         let mut specs = vec![REGIONAL_CARD_TABLE, REGIONAL_REMEMBERED_CARDS];
+        #[cfg(not(feature = "regional_cards"))]
+        specs.push(crate::util::metadata::side_metadata::spec_defs::REGIONAL_REMEMBERED_OBJECTS);
         if satb {
             specs.extend(crate::util::metadata::extract_side_metadata(&[
                 *VM::VMObjectModel::GLOBAL_LOG_BIT_SPEC,
@@ -587,7 +591,7 @@ impl<VM: VMBinding> Regional<VM> {
     }
 
     /// Requests a global mark at the next mark point.
-    #[cfg(all(test, feature = "mock_test", feature = "vo_bit"))]
+    #[cfg(all(test, feature = "mock_test"))]
     pub(crate) fn request_gmp_kickoff(&self) {
         self.sched.lock().unwrap().request_global_mark();
     }
@@ -724,6 +728,24 @@ impl<VM: VMBinding> Regional<VM> {
 
     /// Whether `src` to `target` crosses regions and `target` may be collected later.
     #[inline(always)]
+    /// Clears the object bits of dead objects outside the regions, whose memory their space may
+    /// reuse. Call before the spaces release. Spaces clear VO bits themselves.
+    fn clear_dead_common_object_bits(&self) {
+        if cfg!(feature = "regional_cards") {
+            return;
+        }
+        let mut dead = vec![];
+        let mut e = cards::ObjectBitEnumerator(|o: ObjectReference| {
+            if cards::has_object_bit(o) && !o.is_live() {
+                dead.push(o);
+            }
+        });
+        enumerate_common_spaces(self, &mut e);
+        for o in dead {
+            cards::clear_object_bit(o);
+        }
+    }
+
     pub(super) fn is_cross_region_ref(
         &self,
         src: ObjectReference,
@@ -1057,15 +1079,29 @@ impl<VM: VMBinding> Regional<VM> {
             if r.has_flag(flags::MARKED_IN_PLACE) {
                 // Keep the region and hide dead objects. During a GMP, also clear their GMP mark.
                 let gmp_mark = VM::VMObjectModel::LOCAL_MARK_BIT_SPEC;
+                let pgc_live = |o: ObjectReference| {
+                    REGIONAL_PGC_MARK.load_atomic::<u8>(o.to_raw_address(), Ordering::SeqCst) != 0
+                };
+                let clear_gmp_mark = |o: ObjectReference| {
+                    gmp_mark.store_atomic::<VM, u8>(o, 0, None, Ordering::SeqCst)
+                };
                 self.regions.scrub_region(r, |o| {
-                    let live = REGIONAL_PGC_MARK
-                        .load_atomic::<u8>(o.to_raw_address(), Ordering::SeqCst)
-                        != 0;
-                    if !live && gmp {
-                        gmp_mark.store_atomic::<VM, u8>(o, 0, None, Ordering::SeqCst);
+                    let live = pgc_live(o);
+                    if !live && gmp && cfg!(feature = "regional_cards") {
+                        clear_gmp_mark(o);
                     }
                     live
                 });
+                if gmp && !cfg!(feature = "regional_cards") {
+                    // Object bits don't cover every object, so find marked ones.
+                    let mut dead = vec![];
+                    RegionSpace::<VM>::for_each_gmp_marked(r, |o| {
+                        if !pgc_live(o) {
+                            dead.push(o);
+                        }
+                    });
+                    dead.into_iter().for_each(clear_gmp_mark);
+                }
                 REGIONAL_PGC_MARK.bzero_metadata(r.start(), Region::BYTES);
                 r.clear_flag(
                     flags::IN_CS | flags::MARKED_IN_PLACE | flags::LIVE_KNOWN | flags::NO_EVACUATE,
@@ -1131,6 +1167,7 @@ impl<VM: VMBinding> Regional<VM> {
         self.regions.count_live_bytes.store(false, Ordering::SeqCst);
         self.regions.flush_page_resource();
         if full {
+            self.clear_dead_common_object_bits();
             self.common.release(tls, true);
             #[cfg(feature = "vo_bit")]
             self.common.scrub_dead_immortal_objects();

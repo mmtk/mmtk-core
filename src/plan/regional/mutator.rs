@@ -1,6 +1,6 @@
-use super::barrier::{RegionalCardSemantics, RegionalSatbSemantics};
+use super::barrier::RegionalSatbSemantics;
 use super::global::Regional;
-use crate::plan::barriers::{Barrier, CardMarkingBarrier, SATBBarrier};
+use crate::plan::barriers::{Barrier, SATBBarrier};
 use crate::plan::concurrent::Pause;
 use crate::plan::mutator_context::{
     common_prepare_func, common_release_func, create_allocator_mapping, create_space_mapping,
@@ -75,9 +75,21 @@ pub fn create_regional_mutator<VM: VMBinding>(
         satb.set_weak_ref_barrier_enabled(true);
         Box::new(satb)
     } else {
-        Box::new(CardMarkingBarrier::new(RegionalCardSemantics::<VM>::new()))
+        card_barrier(mmtk)
     };
     MutatorBuilder::new(tls, mmtk, config)
         .barrier(barrier)
         .build()
+}
+
+#[cfg(feature = "regional_cards")]
+fn card_barrier<VM: VMBinding>(_mmtk: &'static MMTK<VM>) -> Box<dyn Barrier<VM>> {
+    use super::barrier::RegionalCardSemantics;
+    use crate::plan::barriers::CardMarkingBarrier;
+    Box::new(CardMarkingBarrier::new(RegionalCardSemantics::<VM>::new()))
+}
+
+#[cfg(not(feature = "regional_cards"))]
+fn card_barrier<VM: VMBinding>(_mmtk: &'static MMTK<VM>) -> Box<dyn Barrier<VM>> {
+    unreachable!("Regional uses the SATB barrier without `regional_cards`")
 }

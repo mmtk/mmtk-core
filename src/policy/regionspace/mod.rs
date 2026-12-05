@@ -818,16 +818,25 @@ impl<VM: VMBinding> RegionSpace<VM> {
         }
         let mark = VM::VMObjectModel::LOCAL_MARK_BIT_SPEC;
         let mut finder = destinations::HoleFinder::new(r.start(), r.end());
-        let live = self.scrub_region(r, |o| {
-            let live = mark.is_marked::<VM>(o, Ordering::SeqCst);
-            if live {
-                finder.live(
-                    o.to_object_start::<VM>(),
-                    VM::VMObjectModel::get_current_size(o),
-                );
-            }
-            live
-        });
+        let mut live = 0;
+        let mut count = |o: ObjectReference| {
+            let bytes = VM::VMObjectModel::get_current_size(o);
+            live += bytes;
+            finder.live(o.to_object_start::<VM>(), bytes);
+        };
+        if cfg!(feature = "regional_cards") {
+            // VO bits cover every object.
+            self.scrub_region(r, |o| {
+                let live = mark.is_marked::<VM>(o, Ordering::SeqCst);
+                if live {
+                    count(o);
+                }
+                live
+            });
+        } else {
+            Self::for_each_gmp_marked(r, count);
+            self.scrub_region(r, |o| mark.is_marked::<VM>(o, Ordering::SeqCst));
+        }
         if live == 0 {
             self.release_region(r);
             return true;
@@ -855,24 +864,28 @@ impl<VM: VMBinding> RegionSpace<VM> {
         self.flush_page_resource();
     }
 
-    /// Clears VO bits of dead objects. Returns live bytes.
-    pub fn scrub_region(
-        &self,
-        r: Region,
-        mut is_live: impl FnMut(ObjectReference) -> bool,
-    ) -> usize {
-        let mut live = 0;
+    /// Clears the object bits of dead objects, so card scans skip them. `is_live` sees every
+    /// object with an object bit, in address order.
+    pub fn scrub_region(&self, r: Region, mut is_live: impl FnMut(ObjectReference) -> bool) {
         let mut dead = vec![];
         cards::for_each_object_in_range(r.start(), r.end(), |o| {
-            if is_live(o) {
-                live += VM::VMObjectModel::get_current_size(o);
-            } else {
+            if !is_live(o) {
                 dead.push(o);
             }
         });
         for o in dead {
-            crate::util::metadata::vo_bit::unset_vo_bit(o);
+            cards::clear_object_bit(o);
         }
-        live
+    }
+
+    /// Visits objects of `r` with a GMP mark, in address order. Needs a side mark bit.
+    pub fn for_each_gmp_marked(r: Region, mut f: impl FnMut(ObjectReference)) {
+        let MetadataSpec::OnSide(s) = *VM::VMObjectModel::LOCAL_MARK_BIT_SPEC.as_spec() else {
+            unreachable!("Regional needs a side mark bit without `regional_cards`")
+        };
+        s.scan_non_zero_values::<u8>(r.start(), r.end(), &mut |a| {
+            // Mark bits are set at object reference addresses.
+            f(unsafe { ObjectReference::from_raw_address_unchecked(a) })
+        });
     }
 }

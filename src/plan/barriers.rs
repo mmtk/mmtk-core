@@ -27,7 +27,8 @@ pub enum BarrierSelector {
     // TODO: We might be able to generalize this to object remembering pre-write barrier.
     SATBBarrier,
     /// Card-marking post-write barrier. The fast path stores 3 into `REGIONAL_CARD_TABLE` for the
-    /// source of every non-null reference store.
+    /// source of every non-null reference store. Regional selects it only with the
+    /// `regional_cards` feature.
     CardMarkingBarrier,
 }
 
@@ -444,16 +445,19 @@ impl<S: BarrierSemantics> Barrier<S::VM> for SATBBarrier<S> {
 
 /// Post-write object barrier that maintains incremental update for
 /// [regional](crate::plan::regional).
+#[cfg(feature = "regional_cards")]
 pub struct CardMarkingBarrier<S: BarrierSemantics> {
     semantics: S,
 }
 
+#[cfg(feature = "regional_cards")]
 impl<S: BarrierSemantics> CardMarkingBarrier<S> {
     pub fn new(semantics: S) -> Self {
         Self { semantics }
     }
 }
 
+#[cfg(feature = "regional_cards")]
 impl<S: BarrierSemantics> Barrier<S::VM> for CardMarkingBarrier<S> {
     fn flush(&mut self) {
         self.semantics.flush();

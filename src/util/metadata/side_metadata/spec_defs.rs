@@ -67,6 +67,8 @@ define_side_metadata_specs!(
     REGIONAL_CARD_TABLE = (global: true, log_num_of_bits: 3, log_bytes_in_region: crate::policy::regionspace::LOG_BYTES_IN_CARD),
     // Regional cards that every PGC scans.
     REGIONAL_REMEMBERED_CARDS = (global: true, log_num_of_bits: 0, log_bytes_in_region: crate::policy::regionspace::LOG_BYTES_IN_CARD),
+    // Regional objects that card scans visit, without `regional_cards`.
+    REGIONAL_REMEMBERED_OBJECTS = (global: true, log_num_of_bits: 0, log_bytes_in_region: LOG_MIN_OBJECT_SIZE as usize),
 );
 
 // This defines all LOCAL side metadata used by mmtk-core.

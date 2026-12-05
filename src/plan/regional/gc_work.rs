@@ -7,7 +7,6 @@ use crate::scheduler::gc_work::RootKind;
 use crate::scheduler::{GCWork, GCWorkContext, GCWorker, WorkBucketStage};
 use crate::util::deadline::now_nanos;
 use crate::util::linear_scan::Region as RegionTrait;
-use crate::util::object_enum::ClosureObjectEnumerator;
 use crate::util::{scanning_helper, Address, ObjectReference};
 use crate::vm::slot::Slot;
 use crate::vm::{ObjectModel, RootsWorkFactory, Scanning, VMBinding};
@@ -105,7 +104,7 @@ impl<VM: VMBinding> Trace for RegionalGmpTrace<VM> {
     /// Like [`RegionalCopyTrace::post_scan_object`]. The next PGC scans the card and fills in the
     /// RSCL.
     fn post_scan_object(&self, object: ObjectReference) {
-        cards::set_bits(object.to_raw_address(), cards::PGC_DIRTY);
+        cards::log_object(object);
         self.plan.post_scan_object(object);
     }
 
@@ -223,8 +222,8 @@ impl<VM: VMBinding, const FULL: bool> RegionalScan<VM, FULL> {
         Some(n)
     }
 
-    /// Scans `object` and adds its card to the RSCL of every other region it points into.
-    /// `slots` is an empty buffer, reused between objects.
+    /// Scans `object` and adds its card to the RSCL of every other region it points into, which
+    /// also gives it its object bit. `slots` is an empty buffer, reused between objects.
     pub(super) fn scan_one(
         plan: &'static Regional<VM>,
         trace: &RegionalCopyTrace<VM, FULL>,
@@ -247,6 +246,9 @@ impl<VM: VMBinding, const FULL: bool> RegionalScan<VM, FULL> {
             if let Some(t) = Self::process_slot(trace, worker, s, queue) {
                 if plan.is_cross_region_ref(object, t) {
                     let r = Region::containing(t);
+                    if last.is_none() {
+                        cards::set_object_bit(object);
+                    }
                     if last != Some(r) {
                         last = Some(r);
                         rscl_record(plan, r, card);
@@ -455,7 +457,7 @@ impl<VM: VMBinding> GCWork<VM> for ScanCommonSpaceCards<VM> {
         let scan_all = self.scan_all;
         let mut todo = vec![];
         {
-            let mut e = ClosureObjectEnumerator::<_, VM>::new(|o: ObjectReference| {
+            let mut e = cards::ObjectBitEnumerator(|o: ObjectReference| {
                 let c = cards::card_start(o.to_raw_address());
                 if scan_all || cards::load(c) & cards::PGC_DIRTY != 0 || cards::is_remembered(c) {
                     todo.push(c);
@@ -558,6 +560,9 @@ impl<VM: VMBinding> GCWork<VM> for GmpMark<VM> {
                         && last != Some(r)
                         && plan.is_cross_region_ref(o, child)
                     {
+                        if last.is_none() {
+                            cards::set_object_bit(o);
+                        }
                         last = Some(r);
                         rscl_record(plan, r, card);
                     }
@@ -728,7 +733,7 @@ impl<VM: VMBinding> RootsWorkFactory<VM::VMSlot> for RegionalGmpRootsFactory<VM>
 }
 
 /// Marks what is left in the pools. The card barrier also needs marked objects in `GMP_DIRTY` cards
-/// and all objects in `GMP_ALLOCATED` regions.
+/// and all objects in `GMP_ALLOCATED` regions, so it needs `regional_cards`.
 pub struct GmpFinalRescan<VM: VMBinding>(PhantomData<VM>);
 impl<VM: VMBinding> Default for GmpFinalRescan<VM> {
     fn default() -> Self {
@@ -782,7 +787,7 @@ impl<VM: VMBinding> GCWork<VM> for GmpFinalRescan<VM> {
         }
         let mut common = vec![];
         {
-            let mut e = ClosureObjectEnumerator::<_, VM>::new(|o: ObjectReference| {
+            let mut e = cards::ObjectBitEnumerator(|o: ObjectReference| {
                 let c = cards::card_start(o.to_raw_address());
                 if cards::load(c) & cards::GMP_DIRTY != 0 && o.is_live() {
                     common.push(o);
