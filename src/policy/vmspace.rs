@@ -38,7 +38,7 @@ impl<VM: VMBinding> SFT for VMSpace<VM> {
         true
     }
     fn is_reachable(&self, object: ObjectReference) -> bool {
-        self.mark_state.is_marked::<VM>(object)
+        self.common.is_uncollected() || self.mark_state.is_marked::<VM>(object)
     }
     #[cfg(feature = "object_pinning")]
     fn pin_object(&self, _object: ObjectReference) -> bool {

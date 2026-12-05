@@ -119,7 +119,7 @@ mod mark_nursery_bits_states {
 /// This type implements a policy for large objects. Each instance corresponds
 /// to one Treadmill space.
 pub struct LargeObjectSpace<VM: VMBinding> {
-    common: CommonSpace<VM>,
+    pub(crate) common: CommonSpace<VM>,
     pr: FreeListPageResource<VM>,
     mark_state: u8,
     in_nursery_gc: bool,
@@ -141,6 +141,9 @@ impl<VM: VMBinding> SFT for LargeObjectSpace<VM> {
         self.get_name()
     }
     fn is_live(&self, object: ObjectReference) -> bool {
+        if self.common.is_uncollected() {
+            return true;
+        }
         if self.rc_enabled {
             if self.is_end_of_satb_or_full_gc {
                 return self.is_marked(object) && self.rc.count(object) > 0;
@@ -239,14 +242,11 @@ impl<VM: VMBinding> SFT for LargeObjectSpace<VM> {
             );
         }
 
+        self.common.on_new_common_object(object);
+
         // global unlog bit: Set if `unlog_allocated_object`.  Ensure it is not set otherwise.
         if self.common.unlog_allocated_object {
             debug_assert!(self.common.needs_log_bit);
-            debug_assert!(
-                !allocate_as_live,
-                "Currently only ConcurrentImmix can allocate as live, and it doesn't unlog allocated objects in LOS."
-            );
-
             VM::VMObjectModel::GLOBAL_LOG_BIT_SPEC.mark_as_unlogged::<VM>(object, Ordering::SeqCst);
         } else {
             #[cfg(debug_assertions)]
@@ -344,6 +344,13 @@ impl<VM: VMBinding> SFT for LargeObjectSpace<VM> {
             println!("is in nursery = {}", is_in_nursery);
         }
         self.common.debug_print_object_global_info(object);
+    }
+}
+
+impl<VM: VMBinding> LargeObjectSpace<VM> {
+    /// [`Space::enumerate_objects`] usable during a GC.
+    pub(crate) fn enumerate_objects_in_gc(&self, enumerator: &mut dyn ObjectEnumerator) {
+        self.treadmill.enumerate_objects(enumerator, true);
     }
 }
 

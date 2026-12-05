@@ -163,6 +163,11 @@ exec_permission_on_all_spaces = []
 # Native MarkSweep only ensures this in eager sweeping mode.
 vo_bit = ["eager_sweeping"]
 
+# Regional remembers cards instead of objects. Mutators mark a card on every reference store and
+# card scans find objects with VO bits. Without it, Regional uses the SATB object barrier and needs
+# no VO bits.
+regional_cards = ["vo_bit"]
+
 # Enable object pinning, in particular, enable pinning/unpinning, and its metadata
 object_pinning = []
 
