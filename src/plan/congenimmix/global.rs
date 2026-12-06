@@ -324,6 +324,15 @@ impl<VM: VMBinding> Plan for ConcurrentGenImmix<VM> {
             Pause::Nursery => {
                 self.allocate_space().release();
                 if !self.concurrent_marking_in_progress() {
+                    // Forget array slices in the young large objects about to be freed.
+                    let dying = self.common.los.unreached_young_ranges();
+                    if !dying.is_empty() {
+                        use crate::vm::slot::MemorySlice;
+                        self.region_remset.lock().unwrap().retain_mut(|chunk| {
+                            chunk.retain(|s| !dying.iter().any(|r| r.contains(&s.start())));
+                            !chunk.is_empty()
+                        });
+                    }
                     self.common.los.release(false);
                 }
                 self.set_old_spaces_all_live(false);

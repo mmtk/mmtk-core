@@ -1,9 +1,9 @@
 use super::global::ConcurrentGenImmix;
 use super::tenure::{record_copy, CopyOutcome, MAX_AGE, WORKER_AGE_STATS};
 use crate::plan::concurrent::Pause;
-use crate::plan::generational::gc_work::{ProcessModBuf, ProcessRegionModBuf};
+use crate::plan::generational::gc_work::ProcessModBuf;
 use crate::plan::generational::global::GenerationalPlan;
-use crate::plan::tracing::gc_work::closure::ProcessNodes;
+use crate::plan::tracing::gc_work::closure::{ProcessNodes, ProcessSlots};
 use crate::plan::tracing::{Trace, UnsupportedTrace};
 use crate::plan::{ObjectQueue, PlanTraceObject};
 use crate::policy::gc_work::TraceKind;
@@ -13,7 +13,7 @@ use crate::scheduler::{GCWork, GCWorkContext, GCWorker, WorkBucketStage};
 use crate::util::copy::CopySemantics;
 use crate::util::metadata::side_metadata::spec_defs::{CONGENIMMIX_AGE, CONGENIMMIX_MARK};
 use crate::util::{ObjectReference, VMThread, VMWorkerThread};
-use crate::vm::slot::Slot;
+use crate::vm::slot::{MemorySlice, Slot};
 use crate::vm::{ObjectModel, Scanning, VMBinding};
 use crate::MMTK;
 use std::cell::{Cell, RefCell};
@@ -461,8 +461,48 @@ impl<VM: VMBinding> GCWork<VM> for ConcurrentGenImmixProcessRemset<VM> {
         let regions = std::mem::take(&mut *plan.region_remset.lock().unwrap());
         for chunk in regions {
             if !chunk.is_empty() {
-                bucket.add(ProcessRegionModBuf::<ConcurrentGenImmixNurseryTrace<VM>>::new(chunk));
+                bucket.add(ConcurrentGenImmixProcessRegions::<VM>::new(chunk));
             }
+        }
+    }
+}
+
+/// Slices that still point into the nursery stay remembered.
+pub struct ConcurrentGenImmixProcessRegions<VM: VMBinding> {
+    slices: Vec<VM::VMMemorySlice>,
+}
+
+impl<VM: VMBinding> ConcurrentGenImmixProcessRegions<VM> {
+    pub fn new(slices: Vec<VM::VMMemorySlice>) -> Self {
+        Self { slices }
+    }
+}
+
+impl<VM: VMBinding> GCWork<VM> for ConcurrentGenImmixProcessRegions<VM> {
+    fn do_work(&mut self, worker: &mut GCWorker<VM>, mmtk: &'static MMTK<VM>) {
+        let plan = mmtk
+            .get_plan()
+            .downcast_ref::<ConcurrentGenImmix<VM>>()
+            .unwrap();
+        let slots = self.slices.iter().flat_map(|s| s.iter_slots()).collect();
+        GCWork::do_work(
+            &mut ProcessSlots::<ConcurrentGenImmixNurseryTrace<VM>>::new(
+                slots,
+                WorkBucketStage::Closure,
+                true,
+            ),
+            worker,
+            mmtk,
+        );
+        let young: Vec<_> = std::mem::take(&mut self.slices)
+            .into_iter()
+            .filter(|s| {
+                s.iter_slots()
+                    .any(|slot| slot.load().is_some_and(|o| plan.is_object_in_nursery(o)))
+            })
+            .collect();
+        if !young.is_empty() {
+            plan.region_remset.lock().unwrap().push(young);
         }
     }
 }

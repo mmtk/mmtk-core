@@ -509,6 +509,17 @@ impl<VM: VMBinding> LargeObjectSpace<VM> {
         }
     }
 
+    /// Address ranges of the young objects this nursery GC has not reached. `release` frees
+    /// them.
+    pub fn unreached_young_ranges(&self) -> Vec<std::ops::Range<Address>> {
+        let mut ranges = vec![];
+        self.treadmill.for_each_in_collect_nursery(|o| {
+            let start = o.to_object_start::<VM>();
+            ranges.push(start..start + VM::VMObjectModel::get_current_size(*o));
+        });
+        ranges
+    }
+
     /// Report every object as live until reset (for collections that do not trace this space).
     pub fn set_all_live(&self, all_live: bool) {
         self.all_live.store(all_live, Ordering::Relaxed);
