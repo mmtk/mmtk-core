@@ -307,9 +307,6 @@ impl<VM: VMBinding> Plan for ConcurrentGenImmix<VM> {
                     UnlogBitsOperation::NoOp,
                 );
                 self.common.prepare(tls, true);
-                // Rebuilt by the trace (the tenure objects may move).
-                let _ = self.remset.take_all();
-                self.region_remset.lock().unwrap().clear();
             }
             Pause::RefCount | Pause::Increment => unreachable!(),
         }
@@ -352,7 +349,10 @@ impl<VM: VMBinding> Plan for ConcurrentGenImmix<VM> {
                 self.clear_nursery_marks();
             }
             Pause::Full => {
+                // Mutators flush their barrier buffers during root scanning, after prepare.
                 // Rebuilt after the closure.
+                let _ = self.remset.take_all();
+                self.region_remset.lock().unwrap().clear();
                 self.tenure.release(true, UnlogBitsOperation::BulkSet);
                 self.common.release(tls, true);
                 self.clear_nursery_marks();
