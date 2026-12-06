@@ -25,6 +25,8 @@ pub struct CopySpace<VM: VMBinding> {
     from_space: AtomicBool,
     /// Plan-owned side metadata, cleared with the forwarding bits on release.
     extra_local_specs: Vec<SideMetadataSpec>,
+    in_place_mark: Option<SideMetadataSpec>,
+    marking_in_place: AtomicBool,
 }
 
 impl<VM: VMBinding> SFT for CopySpace<VM> {
@@ -33,6 +35,10 @@ impl<VM: VMBinding> SFT for CopySpace<VM> {
     }
 
     fn is_live(&self, object: ObjectReference) -> bool {
+        if self.marking_in_place.load(Ordering::SeqCst) {
+            let mark = self.in_place_mark.as_ref().unwrap();
+            return mark.load_atomic::<u8>(object.to_raw_address(), Ordering::SeqCst) != 0;
+        }
         !self.is_from_space() || object_forwarding::is_forwarded::<VM>(object)
     }
 
@@ -209,7 +215,22 @@ impl<VM: VMBinding> CopySpace<VM> {
             common,
             from_space: AtomicBool::new(from_space),
             extra_local_specs,
+            in_place_mark: None,
+            marking_in_place: AtomicBool::new(false),
         }
+    }
+
+    /// Uses `spec`, one of the extra local specs, as the in-place mark.
+    pub fn with_in_place_mark(mut self, spec: SideMetadataSpec) -> Self {
+        debug_assert!(self.extra_local_specs.contains(&spec));
+        self.in_place_mark = Some(spec);
+        self
+    }
+
+    /// While set, `is_live` reports the in-place mark instead of the forwarding state.
+    pub fn set_marking_in_place(&self, marking: bool) {
+        debug_assert!(self.in_place_mark.is_some());
+        self.marking_in_place.store(marking, Ordering::SeqCst);
     }
 
     pub fn prepare(&self, from_space: bool) {

@@ -307,6 +307,7 @@ impl<VM: VMBinding> Plan for ConcurrentGenImmix<VM> {
                     UnlogBitsOperation::NoOp,
                 );
                 self.common.prepare(tls, true);
+                self.set_nursery_marking_in_place(true);
             }
             Pause::RefCount | Pause::Increment => unreachable!(),
         }
@@ -355,6 +356,7 @@ impl<VM: VMBinding> Plan for ConcurrentGenImmix<VM> {
                 self.region_remset.lock().unwrap().clear();
                 self.tenure.release(true, UnlogBitsOperation::BulkSet);
                 self.common.release(tls, true);
+                self.set_nursery_marking_in_place(false);
                 self.clear_nursery_marks();
             }
             Pause::RefCount | Pause::Increment => unreachable!(),
@@ -598,12 +600,14 @@ impl<VM: VMBinding> ConcurrentGenImmix<VM> {
             plan_args.get_nursery_space_args("nursery0", true, false, VMRequest::discontiguous()),
             false,
             vec![CONGENIMMIX_AGE, CONGENIMMIX_MARK],
-        );
+        )
+        .with_in_place_mark(CONGENIMMIX_MARK);
         let nursery1 = CopySpace::new_with_local_specs(
             plan_args.get_nursery_space_args("nursery1", true, false, VMRequest::discontiguous()),
             false,
             vec![CONGENIMMIX_AGE, CONGENIMMIX_MARK],
-        );
+        )
+        .with_in_place_mark(CONGENIMMIX_MARK);
         let tenure = ImmixSpace::new(
             plan_args.get_mature_space_args("tenure", true, false, VMRequest::discontiguous()),
             ImmixSpaceArgs {
@@ -786,6 +790,11 @@ impl<VM: VMBinding> ConcurrentGenImmix<VM> {
     /// Neither survivor nor tenure space had room. The next collection is global.
     pub(super) fn raise_backout(&self) {
         self.backout.store(true, Ordering::Relaxed);
+    }
+
+    fn set_nursery_marking_in_place(&self, marking: bool) {
+        self.nursery0.set_marking_in_place(marking);
+        self.nursery1.set_marking_in_place(marking);
     }
 
     fn clear_nursery_marks(&self) {
