@@ -47,6 +47,7 @@ impl<F: Finalizable> FinalizableProcessor<F> {
         tls: VMWorkerThread,
         tracer: &mut OT,
         nursery: bool,
+        is_young: impl Fn(ObjectReference) -> bool,
     ) {
         let start = if nursery { self.nursery_index } else { 0 };
 
@@ -79,8 +80,15 @@ impl<F: Finalizable> FinalizableProcessor<F> {
         // Keep the finalizable objects alive.
         self.forward_finalizable(tracer, nursery);
 
-        // Set nursery_index to the end of the candidates (the candidates before the index are scanned)
+        // Candidates before `nursery_index` are mature and skipped by nursery GCs. A plan that
+        // ages survivors in the nursery may move a candidate again, so keep those after it.
+        let scanned = self.candidates.split_off(start);
+        let (mature, young): (Vec<F>, Vec<F>) = scanned
+            .into_iter()
+            .partition(|f| !is_young(f.get_reference()));
+        self.candidates.extend(mature);
         self.nursery_index = self.candidates.len();
+        self.candidates.extend(young);
 
         VM::VMCollection::schedule_finalization(tls);
     }
@@ -167,7 +175,11 @@ impl<T: Trace> GCWork<T::VM> for Finalization<T> {
         let tracer_context = DefaultObjectTracerContext::<T>::new(WorkBucketStage::FinalRefClosure);
         let tls = worker.tls;
         tracer_context.with_tracer(worker, |tracer| {
-            finalizable_processor.scan::<T::VM, _>(tls, tracer, is_nursery_gc(mmtk.get_plan()));
+            let plan = mmtk.get_plan();
+            finalizable_processor.scan::<T::VM, _>(tls, tracer, is_nursery_gc(plan), |o| {
+                plan.generational()
+                    .is_some_and(|gen| gen.is_object_in_nursery(o))
+            });
         });
 
         let num_candidates_end = finalizable_processor.candidates.len();
