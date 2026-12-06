@@ -54,6 +54,11 @@ pub enum PlanSelector {
     LXR,
     /// Concurrent non-moving immix using SATB
     ConcurrentImmix,
+    /// Region-based collector with copying partial collections and concurrent marking.
+    Regional,
+    /// Non-moving mark-sweep with time-sliced incremental SATB marking scheduled to meet a target
+    /// mutator utilization. A port of OpenJ9's `metronome` GC policy.
+    IncrementalMarkSweep,
 }
 
 /// MMTk option for perf events
@@ -1000,6 +1005,10 @@ options! {
     transparent_hugepages:  bool                    [|v: &bool| !v || cfg!(target_os = "linux")] = false,
     /// Count live bytes for objects in each space during a GC.
     count_live_bytes_in_gc: bool                    [always_valid] = false,
+    /// For the mark-sweep free-list allocator: merge adjacent free cells in a block into intervals,
+    /// and let each size class bump-allocate through an interval. When false, every free cell
+    /// is a single interval of its own, so allocation is just popping a single cell at a time.
+    marksweep_free_intervals: bool                  [always_valid] = true,
     /// Make every GC a defragment GC. (for debugging)
     immix_always_defrag: bool                       [always_valid] = false,
     /// Mark every allocated block as defragmentation source before GC. (for debugging)
@@ -1032,7 +1041,46 @@ options! {
     /// consider splitting. Early generations are small and near the roots, where splitting costs a
     /// work packet and buys little; the chain only gets long enough to matter further down. Zero
     /// considers every generation.
-    lxr_min_packet_split_depth: usize               [always_valid] = 16
+    lxr_min_packet_split_depth: usize               [always_valid] = 16,
+    // Regional
+    //
+    // Maximum region age. Regions age by one per partial collection survived.
+    regional_max_age: usize                         [|v: &usize| *v >= 2 && *v <= 63] = 24,
+    /// Every partial collection collects regions up to this age.
+    regional_young_max_age: usize                 [|v: &usize| *v <= 8] = 1,
+    /// Minimum nursery size, percent of maximum heap.
+    regional_nursery_min_percent: usize                [|v: &usize| *v >= 1 && *v <= 90] = 25,
+    /// Maximum nursery size, percent of maximum heap.
+    regional_nursery_max_percent: usize                [|v: &usize| *v >= 1 && *v <= 90] = 75,
+    /// Old regions added to a partial collection for their free memory, percent of young regions.
+    regional_dcss_budget_percent: usize             [|v: &usize| *v <= 100] = 7,
+    /// Old regions added to sample other ages' survival rates, percent of young regions.
+    regional_core_sampling_percent: usize           [|v: &usize| *v <= 100] = 3,
+    /// Minimum expected free percentage for collecting an old region.
+    regional_fragmentation_target_percent: usize    [|v: &usize| *v <= 100] = 5,
+    /// Soft pause limit in milliseconds. Longer pauses shrink the nursery.
+    regional_target_pause_millis: usize             [|v: &usize| *v >= 1] = 200,
+    /// Use `BarrierSelector::SATBBarrier` instead of card marking. Needs a side log bit. Only
+    /// read with the `regional_cards` feature; without it Regional always uses SATB.
+    regional_satb_barrier: bool                     [always_valid] = false,
+    /// Mark concurrently between pauses.
+    regional_concurrent_gmp: bool                   [always_valid] = true,
+    /// Percent of free memory to leave unused when a global mark ends.
+    regional_kickoff_headroom_percent: usize        [|v: &usize| *v <= 50] = 2,
+    /// GC quantum length in microseconds, defaults to 3000.
+    incremental_marksweep_beat_us: usize                    [|v: &usize| *v >= 100] = 3000,
+    /// Utilization window in microseconds. 0 = 20 x beat, defaults to 60000.
+    incremental_marksweep_window_us: usize                  [always_valid] = 0,
+    /// Target mutator utilization in percent, defaults to 70.
+    incremental_marksweep_target_utilization: usize         [|v: &usize| *v >= 1 && *v <= 99] = 70,
+    /// Start a cycle when used bytes exceed this percentage of the heap.
+    incremental_marksweep_trigger_percent: usize            [|v: &usize| *v >= 1 && *v <= 100] = 50,
+    /// Headroom bytes added to live bytes when re-arming the trigger, defaults to 1MiB.
+    incremental_marksweep_headroom_bytes: usize             [always_valid] = 1 << 20,
+    /// On allocation failure, finish the current cycle synchronously.
+    incremental_marksweep_synchronous_gc_on_oom: bool       [always_valid] = true,
+    /// Tracing cost units between deadline checks.
+    incremental_marksweep_trace_cost_to_check_yield: usize  [|v: &usize| *v >= 1] = 500
 }
 
 #[cfg(test)]
