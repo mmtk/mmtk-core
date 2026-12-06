@@ -864,8 +864,9 @@ impl<VM: VMBinding> RegionSpace<VM> {
         self.flush_page_resource();
     }
 
-    /// Clears the object bits of dead objects, so card scans skip them. `is_live` sees every
-    /// object with an object bit, in address order.
+    /// Clears the object bits of dead objects, so card scans skip them, and their VO bits.
+    /// `is_live` sees every object with an object bit, in address order, then with `vo_bit` but
+    /// not `regional_cards` every object with a VO bit.
     pub fn scrub_region(&self, r: Region, mut is_live: impl FnMut(ObjectReference) -> bool) {
         let mut dead = vec![];
         cards::for_each_object_in_range(r.start(), r.end(), |o| {
@@ -875,6 +876,24 @@ impl<VM: VMBinding> RegionSpace<VM> {
         });
         for o in dead {
             cards::clear_object_bit(o);
+        }
+
+        #[cfg(all(feature = "vo_bit", not(feature = "regional_cards")))]
+        {
+            let mut dead = vec![];
+            crate::util::metadata::side_metadata::spec_defs::VO_BIT.scan_non_zero_values::<u8>(
+                r.start(),
+                r.end(),
+                &mut |a| {
+                    let o = crate::util::metadata::vo_bit::get_object_ref_for_vo_addr(a);
+                    if !is_live(o) {
+                        dead.push(o);
+                    }
+                },
+            );
+            for o in dead {
+                crate::util::metadata::vo_bit::unset_vo_bit(o);
+            }
         }
     }
 

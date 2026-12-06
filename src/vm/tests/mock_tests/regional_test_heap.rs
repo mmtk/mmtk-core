@@ -85,6 +85,13 @@ pub fn check_object(o: ObjectReference, id: Option<usize>) {
         crate::util::metadata::vo_bit::is_vo_bit_set(o),
         "{o}: reachable object without VO bit"
     );
+    // A stale VO bit of a dead object inside `o` would hide `o` from internal-pointer lookups.
+    #[cfg(feature = "vo_bit")]
+    assert_eq!(
+        memory_manager::find_object_from_internal_pointer(start_of(o) + size - 8usize, size),
+        Some(o),
+        "{o}: internal pointer resolves elsewhere"
+    );
 }
 
 pub fn setup() -> RegionalVM {

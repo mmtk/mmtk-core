@@ -20,15 +20,18 @@ use std::sync::atomic::Ordering;
 
 /// The object that holds the destination slice.
 fn owner<VM: VMBinding>(dst: &VM::VMMemorySlice) -> Option<ObjectReference> {
+    if dst.bytes() == 0 {
+        return dst.object();
+    }
     #[cfg(feature = "vo_bit")]
     let owner = dst.object().or_else(|| {
         crate::memory_manager::find_object_from_internal_pointer(dst.start(), usize::MAX)
     });
     #[cfg(not(feature = "vo_bit"))]
     let owner = dst.object();
-    debug_assert!(
+    assert!(
         owner.is_some(),
-        "Regional: no owner object for a copied slice"
+        "Regional: no owner for a copied slice: implement MemorySlice::object() or enable vo_bit"
     );
     owner
 }
