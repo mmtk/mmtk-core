@@ -227,6 +227,13 @@ impl<VM: VMBinding> Plan for Regional<VM> {
         ));
     }
 
+    /// The binding links pending references without a barrier, so the next PGC must scan them.
+    fn references_enqueued(&self, references: &[ObjectReference]) {
+        for &r in references {
+            cards::dirty_object(r);
+        }
+    }
+
     fn get_allocator_mapping(&self) -> &'static EnumMap<AllocationSemantics, AllocatorSelector> {
         &super::mutator::ALLOCATOR_MAPPING
     }

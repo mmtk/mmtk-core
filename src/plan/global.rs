@@ -402,6 +402,10 @@ pub trait Plan: 'static + HasSpaces + Sync + Downcast {
     /// the current GC has just finished.
     fn current_gc_may_move_object(&self) -> bool;
 
+    /// Called after [`crate::vm::ReferenceGlue::enqueue_references`]. The binding may have linked
+    /// `references` together (for example through a pending-list field) without a write barrier.
+    fn references_enqueued(&self, _references: &[ObjectReference]) {}
+
     /// An object is firstly reached by a sanity GC. So the object is reachable
     /// in the current GC, and all the GC work has been done for the object (such as
     /// tracing and releasing). A plan can implement this to
