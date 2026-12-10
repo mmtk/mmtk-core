@@ -69,6 +69,11 @@ impl TreadMill {
         std::mem::take(&mut sync.collect_nursery)
     }
 
+    /// Visit the objects in the `collect_nursery` without taking them.
+    pub fn for_each_in_collect_nursery(&self, f: impl FnMut(&ObjectReference)) {
+        self.sync.lock().unwrap().collect_nursery.iter().for_each(f);
+    }
+
     /// Take all objects from the `alloc_nursery`.
     pub fn collect_alloc_nursery(&self) -> impl IntoIterator<Item = ObjectReference> {
         let mut sync = self.sync.lock().unwrap();

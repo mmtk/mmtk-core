@@ -54,6 +54,11 @@ pub enum PlanSelector {
     LXR,
     /// Concurrent non-moving immix using SATB
     ConcurrentImmix,
+    /// Non-moving mark-sweep with time-sliced incremental SATB marking scheduled to meet a target
+    /// mutator utilization.
+    IncrementalMarkSweep,
+    /// Generational: an aging semispace nursery over a concurrently marked Immix mature space.
+    ConcurrentGenImmix,
 }
 
 /// MMTk option for perf events
@@ -1000,6 +1005,10 @@ options! {
     transparent_hugepages:  bool                    [|v: &bool| !v || cfg!(target_os = "linux")] = false,
     /// Count live bytes for objects in each space during a GC.
     count_live_bytes_in_gc: bool                    [always_valid] = false,
+    /// For the mark-sweep free-list allocator: merge adjacent free cells in a block into intervals,
+    /// and let each size class bump-allocate through an interval. When false, every free cell
+    /// is a single interval of its own, so allocation is just popping a single cell at a time.
+    marksweep_free_intervals: bool                  [always_valid] = true,
     /// Make every GC a defragment GC. (for debugging)
     immix_always_defrag: bool                       [always_valid] = false,
     /// Mark every allocated block as defragmentation source before GC. (for debugging)
@@ -1032,7 +1041,58 @@ options! {
     /// consider splitting. Early generations are small and near the roots, where splitting costs a
     /// work packet and buys little; the chain only gets long enough to matter further down. Zero
     /// considers every generation.
-    lxr_min_packet_split_depth: usize               [always_valid] = 16
+    lxr_min_packet_split_depth: usize               [always_valid] = 16,
+    /// GC quantum length in microseconds, defaults to 3000.
+    incremental_marksweep_beat_us: usize                    [|v: &usize| *v >= 100] = 3000,
+    /// Utilization window in microseconds. 0 = 20 x beat, defaults to 60000.
+    incremental_marksweep_window_us: usize                  [always_valid] = 0,
+    /// Target mutator utilization in percent, defaults to 70.
+    incremental_marksweep_target_utilization: usize         [|v: &usize| *v >= 1 && *v <= 99] = 70,
+    /// Start a cycle when used bytes exceed this percentage of the heap.
+    incremental_marksweep_trigger_percent: usize            [|v: &usize| *v >= 1 && *v <= 100] = 50,
+    /// Headroom bytes added to live bytes when re-arming the trigger, defaults to 1MiB.
+    incremental_marksweep_headroom_bytes: usize             [always_valid] = 1 << 20,
+    /// On allocation failure, finish the current cycle synchronously.
+    incremental_marksweep_synchronous_gc_on_oom: bool       [always_valid] = true,
+    /// Tracing cost units between deadline checks.
+    incremental_marksweep_trace_cost_to_check_yield: usize  [|v: &usize| *v >= 1] = 500,
+    /// Tenure strategies: fixed, adaptive, lookback, history.
+    congenimmix_tenure_fixed: bool                       [always_valid] = false,
+    /// Age used by the fixed strategy.
+    congenimmix_tenure_fixed_age: usize                  [|v: &usize| *v <= 14] = 14,
+    congenimmix_tenure_adaptive: bool                    [always_valid] = true,
+    congenimmix_tenure_lookback: bool                    [always_valid] = true,
+    congenimmix_tenure_history: bool                     [always_valid] = true,
+    /// Survival threshold of the lookback and history strategies, in percent.
+    congenimmix_tenure_survival_threshold_percent: usize [|v: &usize| *v <= 100] = 99,
+    /// Initial adaptive tenure age, 1..=14. 0 computes it from the nursery size.
+    congenimmix_initial_tenure_age: usize                [|v: &usize| *v <= 14] = 0,
+    /// Tilt the survivor/allocate split.
+    congenimmix_tilt: bool                               [always_valid] = true,
+    congenimmix_survivor_min_percent: usize              [|v: &usize| *v >= 1 && *v <= 50] = 10,
+    congenimmix_survivor_max_percent: usize              [|v: &usize| *v >= 1 && *v <= 50] = 50,
+    /// Largest tilt change per scavenge, in percent.
+    congenimmix_tilt_max_change_percent: usize           [|v: &usize| *v <= 50] = 10,
+    /// Maximum nursery size, percent of the heap.
+    congenimmix_nursery_max_percent: usize               [|v: &usize| *v >= 1 && *v <= 90] = 25,
+    /// Initial and minimum nursery size, percent of the initial heap.
+    congenimmix_nursery_min_percent: usize               [|v: &usize| *v >= 1 && *v <= 90] = 25,
+    /// Resize the nursery from scavenge times.
+    congenimmix_dnss: bool                               [always_valid] = true,
+    /// Failed-tenure bytes that make the next collection global.
+    congenimmix_failed_tenure_threshold: usize           [always_valid] = 0,
+    /// Concurrent marking of the tenure space.
+    congenimmix_concurrent_mark: bool                    [always_valid] = true,
+    /// Allocation-to-trace rate.
+    congenimmix_concurrent_level: usize                  [|v: &usize| *v >= 1] = 8,
+    /// Kickoff headroom, percent of free tenure after the last global GC.
+    congenimmix_kickoff_headroom_percent: usize          [|v: &usize| *v <= 50] = 2,
+    /// Make allocating mutators wait for marking to keep up.
+    congenimmix_allocation_tax: bool                     [always_valid] = true,
+    /// GC time percent above which a global GC freeing less than
+    /// `congenimmix_excessive_gc_free_percent` escalates.
+    congenimmix_excessive_gc_ratio: usize                [|v: &usize| *v <= 100] = 95,
+    congenimmix_excessive_gc_free_percent: usize         [|v: &usize| *v <= 100] = 3
 }
 
 #[cfg(test)]

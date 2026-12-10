@@ -23,6 +23,7 @@ pub(crate) mod mock_test_prelude {
     pub use crate::vm::*;
 }
 
+mod congenimmix_test_util;
 mod mock_test_allocate_align_offset;
 mod mock_test_allocate_no_gc_oom_on_acquire_allow_oom_call;
 mod mock_test_allocate_no_gc_oom_on_acquire_no_oom_call;
@@ -37,10 +38,18 @@ mod mock_test_allocate_with_re_enable_collection;
 mod mock_test_allocate_without_initialize_collection;
 mod mock_test_allocator_info;
 mod mock_test_barrier_slow_path_assertion;
+mod mock_test_congenimmix_aging;
+mod mock_test_congenimmix_concurrent;
+// The Immix allocator marks lines allocated during concurrent marking with a bulk write that
+// the `extreme_assertions` side-metadata content checker does not see.
+#[cfg(not(feature = "extreme_assertions"))]
+mod mock_test_congenimmix_nonmoving;
+mod mock_test_congenimmix_percolate;
 #[cfg(feature = "vo_bit")]
 mod mock_test_conservatism;
 mod mock_test_debug_get_object_info;
 mod mock_test_enable_collection_without_disable;
+mod mock_test_free_list_next_interval;
 mod mock_test_gc;
 #[cfg(target_os = "linux")]
 mod mock_test_handle_mmap_conflict;

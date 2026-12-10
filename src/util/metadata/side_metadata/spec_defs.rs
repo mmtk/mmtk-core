@@ -110,6 +110,10 @@ define_side_metadata_specs!(
     OVC_MARK = (global: false, log_num_of_bits: 0, log_bytes_in_region: LOG_BYTES_IN_WORD as usize),
     // Block offset vectors by OVC
     OVC_OFFSET_VECTOR = (global: false, log_num_of_bits: LOG_BITS_IN_ADDRESS, log_bytes_in_region: crate::policy::ovc::forwarding::Block::LOG_BYTES),
+    // ConcurrentGenImmix: 4-bit object age for nursery (survivor) objects.
+    CONGENIMMIX_AGE = (global: false, log_num_of_bits: 2, log_bytes_in_region: LOG_MIN_OBJECT_SIZE as usize),
+    // ConcurrentGenImmix: nursery mark bit for global marks, which mark the nursery in place.
+    CONGENIMMIX_MARK = (global: false, log_num_of_bits: 0, log_bytes_in_region: LOG_MIN_OBJECT_SIZE as usize),
 );
 
 #[cfg(test)]
