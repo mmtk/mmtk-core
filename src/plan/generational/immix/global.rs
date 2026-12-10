@@ -168,11 +168,8 @@ impl<VM: VMBinding> Plan for GenImmix<VM> {
     }
 
     fn current_gc_may_move_object(&self) -> bool {
-        if self.is_current_gc_nursery() {
-            true
-        } else {
-            self.immix_space.in_defrag()
-        }
+        // All GC kinds in GenImmix have to copy objects out of the nursery
+        true
     }
 
     fn get_collection_reserved_pages(&self) -> usize {
