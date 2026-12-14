@@ -63,6 +63,12 @@ define_side_metadata_specs!(
     RC_TABLE = (global: true, log_num_of_bits: crate::util::rc::LOG_REF_COUNT_BITS, log_bytes_in_region: crate::util::rc::LOG_MIN_OBJECT_SIZE),
     // Mark chunks (any plan that uses the chunk map should include this spec in their global sidemetadata specs)
     CHUNK_MARK   = (global: true, log_num_of_bits: 3, log_bytes_in_region: crate::util::heap::chunk_map::Chunk::LOG_BYTES),
+    // Regional card table.
+    REGIONAL_CARD_TABLE = (global: true, log_num_of_bits: 3, log_bytes_in_region: crate::policy::regionspace::LOG_BYTES_IN_CARD),
+    // Regional cards that every PGC scans.
+    REGIONAL_REMEMBERED_CARDS = (global: true, log_num_of_bits: 0, log_bytes_in_region: crate::policy::regionspace::LOG_BYTES_IN_CARD),
+    // Regional objects that card scans visit, without `regional_cards`.
+    REGIONAL_REMEMBERED_OBJECTS = (global: true, log_num_of_bits: 0, log_bytes_in_region: LOG_MIN_OBJECT_SIZE as usize),
 );
 
 // This defines all LOCAL side metadata used by mmtk-core.
@@ -110,6 +116,18 @@ define_side_metadata_specs!(
     OVC_MARK = (global: false, log_num_of_bits: 0, log_bytes_in_region: LOG_BYTES_IN_WORD as usize),
     // Block offset vectors by OVC
     OVC_OFFSET_VECTOR = (global: false, log_num_of_bits: LOG_BITS_IN_ADDRESS, log_bytes_in_region: crate::policy::ovc::forwarding::Block::LOG_BYTES),
+    // Regional region state.
+    REGIONAL_REGION_STATE = (global: false, log_num_of_bits: 3, log_bytes_in_region: crate::policy::regionspace::LOG_BYTES_IN_REGION),
+    // Regional region age.
+    REGIONAL_REGION_AGE = (global: false, log_num_of_bits: 3, log_bytes_in_region: crate::policy::regionspace::LOG_BYTES_IN_REGION),
+    // Regional region flags.
+    REGIONAL_REGION_FLAGS = (global: false, log_num_of_bits: 3, log_bytes_in_region: crate::policy::regionspace::LOG_BYTES_IN_REGION),
+    // Regional region live bytes.
+    REGIONAL_REGION_LIVE = (global: false, log_num_of_bits: LOG_BITS_IN_ADDRESS, log_bytes_in_region: crate::policy::regionspace::LOG_BYTES_IN_REGION),
+    // Regional region projected live bytes.
+    REGIONAL_REGION_PROJECTED = (global: false, log_num_of_bits: LOG_BITS_IN_ADDRESS, log_bytes_in_region: crate::policy::regionspace::LOG_BYTES_IN_REGION),
+    // Regional PGC mark bit, for marking in place.
+    REGIONAL_PGC_MARK = (global: false, log_num_of_bits: 0, log_bytes_in_region: LOG_MIN_OBJECT_SIZE as usize),
 );
 
 #[cfg(test)]

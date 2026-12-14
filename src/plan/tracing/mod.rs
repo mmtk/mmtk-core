@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 
 use crate::plan::PlanTraceObject;
 use crate::policy::gc_work::TraceKind;
-use crate::scheduler::{GCWorker, EDGES_WORK_BUFFER_SIZE};
+use crate::scheduler::{GCWorker, WorkBucketStage, EDGES_WORK_BUFFER_SIZE};
 use crate::util::ObjectReference;
 use crate::vm::VMBinding;
 use crate::{Plan, MMTK};
@@ -100,6 +100,18 @@ pub trait Trace: 'static + Send + Clone {
     ///
     /// [`ImmixSpace`]: crate::policy::immix::ImmixSpace
     fn post_scan_object(&self, object: ObjectReference);
+
+    /// Schedules the scanning of `objects`, which an object tracer has traced and queued, as in
+    /// weak reference processing. The work must go into the `stage` bucket, so that it finishes
+    /// before the bucket's sentinel runs.
+    fn schedule_scan(
+        worker: &mut GCWorker<Self::VM>,
+        objects: Vec<ObjectReference>,
+        stage: WorkBucketStage,
+    ) {
+        let work = gc_work::closure::ProcessNodes::<Self>::new(objects, stage);
+        worker.scheduler().work_buckets[stage].add(work);
+    }
 
     /// Return `true` if [`Self::trace_object`] may move any object.  If any space of the current
     /// plan may move objects during this trace, this method should return `true`.

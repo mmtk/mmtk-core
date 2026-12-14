@@ -173,6 +173,11 @@ impl WorkerMonitor {
         self.notify_work_available_while_locked(all);
     }
 
+    /// Whether any worker is idle.
+    pub(crate) fn has_parked_workers(&self) -> bool {
+        self.parker.parked_workers() != 0
+    }
+
     /// Like `notify_work_available`, but for use by callers that already hold the monitor's
     /// internal lock (such as `park_and_wait` below), to avoid trying to lock it again.
     fn notify_work_available_while_locked(&self, all: bool) {

@@ -7,6 +7,7 @@ use std::vec::Vec;
 use crate::plan::is_nursery_gc;
 use crate::plan::tracing::gc_work::DefaultObjectTracerContext;
 use crate::plan::tracing::Trace;
+use crate::plan::Plan;
 use crate::scheduler::WorkBucketStage;
 use crate::util::ObjectReference;
 use crate::util::VMWorkerThread;
@@ -59,10 +60,10 @@ impl ReferenceProcessors {
     /// This will invoke enqueue for each reference processor, which will
     /// call back to the VM to enqueue references whose referents are cleared
     /// in this GC.
-    pub fn enqueue_refs<VM: VMBinding>(&self, tls: VMWorkerThread) {
-        self.soft.enqueue::<VM>(tls);
-        self.weak.enqueue::<VM>(tls);
-        self.phantom.enqueue::<VM>(tls);
+    pub fn enqueue_refs<VM: VMBinding>(&self, plan: &dyn Plan<VM = VM>, tls: VMWorkerThread) {
+        self.soft.enqueue::<VM>(plan, tls);
+        self.weak.enqueue::<VM>(plan, tls);
+        self.phantom.enqueue::<VM>(plan, tls);
     }
 
     /// A separate reference forwarding step. Normally when we scan refs, we deal with forwarding.
@@ -263,7 +264,7 @@ impl ReferenceProcessor {
     }
 
     /// Inform the binding to enqueue the weak references whose referents were cleared in this GC.
-    pub fn enqueue<VM: VMBinding>(&self, tls: VMWorkerThread) {
+    pub fn enqueue<VM: VMBinding>(&self, plan: &dyn Plan<VM = VM>, tls: VMWorkerThread) {
         // We will acquire a lock below. If anyone tries to insert new weak refs which will acquire the same lock, a deadlock will occur.
         // This does happen for OpenJDK with ConcurrentImmix where a write barrier is triggered during the enqueueing of weak references,
         // and the write barrier scans the objects and attempts to add new weak references.
@@ -297,6 +298,7 @@ impl ReferenceProcessor {
         if !sync.enqueued_references.is_empty() {
             trace!("enqueue: {:?}", sync.enqueued_references);
             VM::VMReferenceGlue::enqueue_references(&sync.enqueued_references, tls);
+            plan.references_enqueued(&sync.enqueued_references);
             sync.enqueued_references.clear();
         }
 
@@ -623,7 +625,8 @@ impl<T: Trace> RefForwarding<T> {
 pub(crate) struct RefEnqueue<VM: VMBinding>(PhantomData<VM>);
 impl<VM: VMBinding> GCWork<VM> for RefEnqueue<VM> {
     fn do_work(&mut self, worker: &mut GCWorker<VM>, mmtk: &'static MMTK<VM>) {
-        mmtk.reference_processors.enqueue_refs::<VM>(worker.tls);
+        mmtk.reference_processors
+            .enqueue_refs::<VM>(mmtk.get_plan(), worker.tls);
     }
 }
 impl<VM: VMBinding> RefEnqueue<VM> {

@@ -5,10 +5,7 @@ pub(crate) mod weakref;
 use std::marker::PhantomData;
 
 use crate::{
-    plan::{
-        tracing::{gc_work::closure::ProcessNodes, Trace},
-        VectorObjectQueue,
-    },
+    plan::{tracing::Trace, VectorObjectQueue},
     scheduler::{GCWorker, WorkBucketStage},
     util::ObjectReference,
     vm::{ObjectTracer, ObjectTracerContext},
@@ -100,7 +97,6 @@ impl<'w, T: Trace> DefaultObjectTracer<'w, T> {
     fn flush(&mut self) {
         let next_nodes = self.queue.take();
         assert!(!next_nodes.is_empty());
-        let work_packet = ProcessNodes::<T>::new(next_nodes, self.stage);
-        self.worker.scheduler().work_buckets[self.stage].add(work_packet);
+        T::schedule_scan(self.worker, next_nodes, self.stage);
     }
 }

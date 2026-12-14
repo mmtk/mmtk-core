@@ -41,6 +41,7 @@ mod mock_test_barrier_slow_path_assertion;
 mod mock_test_conservatism;
 mod mock_test_debug_get_object_info;
 mod mock_test_enable_collection_without_disable;
+mod mock_test_free_list_next_interval;
 mod mock_test_gc;
 #[cfg(target_os = "linux")]
 mod mock_test_handle_mmap_conflict;
@@ -68,6 +69,16 @@ mod mock_test_malloc_ms;
 mod mock_test_mmtk_julia_pr_143;
 #[cfg(feature = "nogc_lock_free")]
 mod mock_test_nogc_lock_free;
+mod mock_test_regional_abort;
+mod mock_test_regional_dcss;
+mod mock_test_regional_gmp_concurrent;
+mod mock_test_regional_gmp_finalizer;
+mod mock_test_regional_gmp_stw;
+mod mock_test_regional_holes;
+mod mock_test_regional_pgc;
+mod mock_test_regional_satb_gmp_concurrent;
+mod mock_test_regional_satb_gmp_stw;
+mod mock_test_regional_satb_pgc;
 mod mock_test_shutdown;
 mod mock_test_side_metadata_gc;
 mod mock_test_slots;
@@ -79,6 +90,7 @@ mod mock_test_vm_layout_default;
 mod mock_test_vm_layout_heap_start;
 mod mock_test_vm_layout_log_address_space;
 mod mock_test_wait_for_no_collection_in_progress;
+mod regional_test_heap;
 
 mod mock_test_doc_avoid_resolving_allocator;
 mod mock_test_doc_mutator_storage;

@@ -62,7 +62,7 @@ pub trait ImmixHooks<VM: VMBinding>: Send + Sync {
 }
 
 pub struct ImmixSpace<VM: VMBinding> {
-    common: CommonSpace<VM>,
+    pub(crate) common: CommonSpace<VM>,
     pr: BlockPageResource<VM, Block>,
     /// Allocation status for all chunks in immix space
     pub chunk_map: ChunkMap,
@@ -122,6 +122,9 @@ impl<VM: VMBinding> SFT for ImmixSpace<VM> {
     }
 
     fn is_live(&self, object: ObjectReference) -> bool {
+        if self.common.is_uncollected() {
+            return true;
+        }
         if self.rc_enabled {
             if self.is_end_of_satb_or_full_gc {
                 if self.is_marked(object) {
@@ -211,6 +214,11 @@ impl<VM: VMBinding> SFT for ImmixSpace<VM> {
     fn initialize_object_metadata(&self, _object: ObjectReference, _bytes: usize) {
         #[cfg(feature = "vo_bit")]
         crate::util::metadata::vo_bit::set_vo_bit(_object);
+        self.common.on_new_common_object(_object);
+        if self.common.unlog_allocated_nonmoving {
+            VM::VMObjectModel::GLOBAL_LOG_BIT_SPEC
+                .mark_as_unlogged::<VM>(_object, Ordering::SeqCst);
+        }
     }
     #[cfg(feature = "vo_bit")]
     fn is_mmtk_object(&self, addr: Address) -> Option<ObjectReference> {
