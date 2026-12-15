@@ -45,13 +45,24 @@ pub fn test_allocator_info() {
                         bump_pointer_offset
                     );
                 }
-                PlanSelector::MarkSweep => {
+                PlanSelector::MarkSweep | PlanSelector::IncrementalMarkSweep => {
                     if cfg!(feature = "malloc_mark_sweep") {
                         // We provide no info for a malloc allocator
                         assert!(matches!(allocator_info, AllocatorInfo::None))
                     } else {
-                        // We haven't implemented for a free list allocator
-                        assert!(matches!(allocator_info, AllocatorInfo::Unimplemented))
+                        let AllocatorInfo::FreeList {
+                            cursors_offset,
+                            limits_offset,
+                            nexts_offset,
+                        } = allocator_info
+                        else {
+                            panic!("Expected AllocatorInfo for a free list allocator");
+                        };
+                        // `limits` follows `cursors`, and `nexts` follows `limits`, one word per bin.
+                        let array_bytes = crate::util::constants::BYTES_IN_ADDRESS
+                            * (crate::policy::marksweepspace::native_ms::MAX_BIN + 1);
+                        assert_eq!(limits_offset - cursors_offset, array_bytes);
+                        assert_eq!(nexts_offset - limits_offset, array_bytes);
                     }
                 }
                 // We provide no info for a large object allocator
