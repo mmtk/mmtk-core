@@ -68,6 +68,7 @@ mod mock_test_malloc_ms;
 mod mock_test_mmtk_julia_pr_143;
 #[cfg(feature = "nogc_lock_free")]
 mod mock_test_nogc_lock_free;
+mod mock_test_root_slots_manual_gc;
 mod mock_test_shutdown;
 mod mock_test_side_metadata_gc;
 mod mock_test_slots;
