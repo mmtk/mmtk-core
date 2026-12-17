@@ -359,11 +359,11 @@ define_mock_vm! {
 ///
 /// For cases where we cannot use trait objects, we can use `MockAny`.
 /// We simply use `Box<MockAny>` and initiate it with a `MockMethod` of
-/// concrete types. For example, [`crate::vm::Scanning::process_weak_refs`]
+/// concrete types. For example, [`crate::vm::Scanning::forward_weak_refs`]
 /// has a signature of `fn(&mut GCWorker<VM>, impl ObjectTracerContext<VM>`.
 /// `ObjectTracerContext` is not object safe. So we just use `Box<MockAny>`
 /// in `MockVM`, and initiate it with a concrete type of `ObjectTracerContext`, such as
-/// `Box::new((MockMethod::<(&'static mut GCWorker<Self>,DefaultObjectTracerContext<UnsupportedTrace<Self>>,),bool>::new_unimplemented())`.
+/// `Box::new((MockMethod::<(&'static mut GCWorker<Self>,DefaultObjectTracerContext<UnsupportedTrace<Self>>,),()>::new_default())`.
 ///
 /// Note that when `MockAny` is used, one needs to make sure that the types of the actual arguments match the argument types used for creating the `MockMethod`.
 /// We provide a default implementation for those `MockAny` methods, and it is very possible that the types in the default implementation do not
@@ -461,7 +461,9 @@ pub struct MockVM<C: MockVMConfig = DefaultMockVMConfig> {
     pub notify_initial_thread_scan_complete: MockMethod<(bool, VMWorkerThread), ()>,
     pub supports_return_barrier: MockMethod<(), bool>,
     pub prepare_for_roots_re_scanning: MockMethod<(), ()>,
-    pub process_weak_refs: Box<dyn MockAny>,
+    // The tracer context is not passed to the mock method, as `ObjectTracerContext` is not
+    // object safe.
+    pub process_weak_refs: MockMethod<&'static mut GCWorker<Self>, bool>,
     pub forward_weak_refs: Box<dyn MockAny>,
 
     // roots
@@ -649,15 +651,8 @@ impl<C: MockVMConfig> Default for MockVM<C> {
             prepare_for_roots_re_scanning: MockMethod::new_fixed(Box::new(|_| {
                 warn!("prepare_for_roots_re_scanning called on MockVM, it is empty at the moment.");
             })),
-            // Same here: the `MockMethod` is just a place holder. See the above comments.
-            process_weak_refs: Box::new(MockMethod::<
-                (
-                    &'static mut GCWorker<Self>,
-                    DefaultObjectTracerContext<UnsupportedTrace<Self>>,
-                ),
-                bool,
-            >::new_unimplemented()),
-            // Same here: the `MockMethod` is just a place holder. See the above comments.
+            process_weak_refs: MockMethod::new_fixed(Box::new(|_| false)),
+            // The `MockMethod` is just a place holder. See the section about `MockAny` on `MockVM`.
             forward_weak_refs: Box::new(MockMethod::<
                 (
                     &'static mut GCWorker<Self>,
@@ -914,13 +909,10 @@ impl<C: MockVMConfig> crate::vm::Scanning<MockVM<C>> for MockVM<C> {
         mock!(prepare_for_roots_re_scanning())
     }
     fn process_weak_refs(
-        _worker: &mut GCWorker<Self>,
+        worker: &mut GCWorker<Self>,
         _tracer_context: impl ObjectTracerContext<Self>,
     ) -> bool {
-        // let worker: &'static mut GCWorker<Self> = lifetime!(worker);
-        // mock_any!(process_weak_refs(worker, tracer_context))
-        warn!("process_weak_refs is not properly mocked. The default implementation does nothing.");
-        false
+        mock!(process_weak_refs(lifetime!(worker)))
     }
     fn forward_weak_refs(
         _worker: &mut GCWorker<Self>,
@@ -1022,6 +1014,21 @@ impl<C: MockVMConfig> MockVM<C> {
         Self::read_mockvm(|vm| vm.vm_specific_root_slots.lock().unwrap().push(slot))
     }
 
+    /// Remove a VM-specific root slot.
+    pub fn remove_vm_specific_root_slot(slot: C::VMSlot) {
+        Self::read_mockvm(|vm| {
+            vm.vm_specific_root_slots
+                .lock()
+                .unwrap()
+                .retain(|s| *s != slot)
+        })
+    }
+
+    /// Remove all the VM-specific root slots.
+    pub fn clear_vm_specific_root_slots() {
+        Self::read_mockvm(|vm| vm.vm_specific_root_slots.lock().unwrap().clear())
+    }
+
     /// Add a root slot for the mutator `tls`. The default `scan_roots_in_mutator_thread` mock
     /// method reports it.
     pub fn add_mutator_root_slot(tls: VMMutatorThread, slot: C::VMSlot) {
@@ -1032,6 +1039,22 @@ impl<C: MockVMConfig> MockVM<C> {
                 .entry(tls)
                 .or_default()
                 .push(slot)
+        })
+    }
+
+    /// Remove a root slot for the mutator `tls`.
+    pub fn remove_mutator_root_slot(tls: VMMutatorThread, slot: C::VMSlot) {
+        Self::read_mockvm(|vm| {
+            if let Some(slots) = vm.mutator_root_slots.lock().unwrap().get_mut(&tls) {
+                slots.retain(|s| *s != slot);
+            }
+        })
+    }
+
+    /// Remove all the root slots for the mutator `tls`.
+    pub fn clear_mutator_root_slots(tls: VMMutatorThread) {
+        Self::read_mockvm(|vm| {
+            vm.mutator_root_slots.lock().unwrap().remove(&tls);
         })
     }
 

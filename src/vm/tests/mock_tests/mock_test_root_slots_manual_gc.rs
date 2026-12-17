@@ -64,42 +64,25 @@ pub fn mutator_roots() {
 }
 
 // The test creates two objects, one reachable from a root slot, and the other not reachable.
-// Record is_live/reachable during a GC (resume_mutator), and assert them later (asserting and failing
-// in GC threads would cause the process to exit -- see panic::set_hook in with_mockvm)
+// Record is_live/reachable during a GC (process_weak_refs, after the transitive closure and before
+// releasing), and assert them later (asserting and failing in GC threads would cause the process
+// to exit -- see panic::set_hook in with_mockvm)
 fn roots_manual_gc(add_root: fn(&MutatorFixture, Address)) {
     with_mockvm(
         || -> MockVM {
             MockVM {
                 get_object_size: MockMethod::new_fixed(Box::new(|_| OBJECT_SIZE)),
                 scan_object: MockMethod::new_fixed(Box::new(|_| {})),
-                resume_mutators: MockMethod::new_fixed(Box::new(|_| {
-                    // Record the results here and assert in the test thread, as a panic in a GC
-                    // thread aborts the process.
-
+                process_weak_refs: MockMethod::new_fixed(Box::new(|_| {
                     let live = load_object(&LIVE);
                     let dead = load_object(&DEAD);
-
-                    // Store live/reachable for the live object
                     LIVE_IS_REACHABLE.store(live.is_reachable(), Ordering::SeqCst);
                     LIVE_IS_LIVE.store(live.is_live(), Ordering::SeqCst);
-
-                    // Store live/reachable for the dead object
-                    if *mock_api::singleton::<MockVM>().get_options().plan
-                        == crate::util::options::PlanSelector::PageProtect
-                        && <MockVM as VMBinding>::VMObjectModel::LOCAL_LOS_MARK_NURSERY_SPEC
-                            .is_in_header()
-                    {
-                        // PageProtect protects the pages of dead objects when releasing them. If the
-                        // LOS mark bit is in the header, checking a dead object accesses a protected
-                        // page and crashes.
-                        DEAD_IS_REACHABLE.store(false, Ordering::SeqCst);
-                        DEAD_IS_LIVE.store(false, Ordering::SeqCst);
-                    } else {
-                        DEAD_IS_REACHABLE.store(dead.is_reachable(), Ordering::SeqCst);
-                        DEAD_IS_LIVE.store(dead.is_live(), Ordering::SeqCst);
-                    }
+                    DEAD_IS_REACHABLE.store(dead.is_reachable(), Ordering::SeqCst);
+                    DEAD_IS_LIVE.store(dead.is_live(), Ordering::SeqCst);
                     CHECKED.store(true, Ordering::SeqCst);
-                    MUTATOR_PARK.unpark_all();
+                    // No more weak reference processing.
+                    false
                 })),
                 ..MockVM::default()
             }
@@ -136,7 +119,7 @@ fn gc_and_check(fixture: &MutatorFixture, live: ObjectReference, dead: ObjectRef
 
     assert!(
         CHECKED.load(Ordering::SeqCst),
-        "The GC did not resume mutators"
+        "The GC did not call process_weak_refs"
     );
     assert_eq!(
         ROOT.load(Ordering::SeqCst),
