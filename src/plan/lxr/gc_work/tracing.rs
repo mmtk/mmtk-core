@@ -344,7 +344,9 @@ impl<VM: VMBinding, const FULL_GC: bool> LXRStopTheWorldProcessEdges<VM, FULL_GC
     ) -> ObjectReference {
         debug_assert!(FULL_GC);
         debug_assert!(object.is_in_any_space());
-        debug_assert!(object.to_raw_address().is_aligned_to(8));
+        debug_assert!(object
+            .to_raw_address()
+            .is_aligned_to(ObjectReference::ALIGNMENT));
         // debug_assert!(object.class_is_valid::<VM>());
         let in_immix_space = self.lxr.immix_space.in_space(object);
         if WEAK_ROOT && !(in_immix_space && Block::containing(object).is_defrag_source()) {
@@ -383,7 +385,12 @@ impl<VM: VMBinding, const FULL_GC: bool> LXRStopTheWorldProcessEdges<VM, FULL_GC
         debug_assert!(!FULL_GC);
         // The memory (lines) of these slots can be reused at any time during mature evacuation.
         // Filter out invalid target objects.
-        if REMSET && (!object.is_in_any_space() || !object.to_raw_address().is_aligned_to(8)) {
+        if REMSET
+            && (!object.is_in_any_space()
+                || !object
+                    .to_raw_address()
+                    .is_aligned_to(ObjectReference::ALIGNMENT))
+        {
             return object;
         }
         let in_immix_space = self.lxr.immix_space.in_space(object);
@@ -398,7 +405,9 @@ impl<VM: VMBinding, const FULL_GC: bool> LXRStopTheWorldProcessEdges<VM, FULL_GC
         }
         debug_assert!(object.is_in_any_space(), "Invalid {:?}", object);
         debug_assert!(
-            object.to_raw_address().is_aligned_to(8),
+            object
+                .to_raw_address()
+                .is_aligned_to(ObjectReference::ALIGNMENT),
             "Invalid {:?} remset={}",
             object,
             self.remset_recorded_slots
