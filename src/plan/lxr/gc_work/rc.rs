@@ -330,10 +330,6 @@ impl<VM: VMBinding, const KIND: EdgeKind> ProcessIncs<VM, KIND> {
         if Block::containing(o).get_state() != BlockState::Nursery {
             return true;
         }
-        if cfg!(debug_assertions) {
-            let cls = unsafe { (o.to_raw_address() + 8usize).load::<u32>() };
-            assert!(cls != 0, "ERROR {:?} rc={}", o, self.rc.count(o));
-        }
         false
     }
 

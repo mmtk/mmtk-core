@@ -619,6 +619,13 @@ impl<C: MockVMConfig> Default for MockVM<C> {
                     std::ptr::copy_nonoverlapping::<u8>(src.to_ptr(), dst.to_mut_ptr(), bytes)
                 };
                 let to = Self::object_start_to_ref(dst);
+                trace!(
+                    "Copy object {} to {} ({:?}, {} bytes)",
+                    from,
+                    to,
+                    semantics,
+                    bytes
+                );
                 copy_context.post_copy(to, bytes, semantics);
                 to
             })),
