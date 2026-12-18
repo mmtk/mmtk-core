@@ -405,12 +405,13 @@ pub struct MockVM<C: MockVMConfig = DefaultMockVMConfig> {
     pub post_forwarding: MockMethod<VMWorkerThread, ()>,
     pub vm_live_bytes: MockMethod<(), usize>,
     pub create_gc_trigger: MockMethod<(), Box<dyn GCTriggerPolicy<Self>>>,
+    pub on_transitive_closure_finished: MockMethod<VMWorkerThread, ()>,
     // object model
     pub copy_object: MockMethod<
         (
             ObjectReference,
             CopySemantics,
-            &'static GCWorkerCopyContext<Self>,
+            &'static mut GCWorkerCopyContext<Self>,
         ),
         ObjectReference,
     >,
@@ -418,7 +419,7 @@ pub struct MockVM<C: MockVMConfig = DefaultMockVMConfig> {
         (
             ObjectReference,
             CopySemantics,
-            &'static GCWorkerCopyContext<Self>,
+            &'static mut GCWorkerCopyContext<Self>,
         ),
         Option<ObjectReference>,
     >,
@@ -605,18 +606,54 @@ impl<C: MockVMConfig> Default for MockVM<C> {
             post_forwarding: MockMethod::new_default(),
             vm_live_bytes: MockMethod::new_default(),
             create_gc_trigger: MockMethod::new_unimplemented(),
+            on_transitive_closure_finished: MockMethod::new_default(),
 
-            copy_object: MockMethod::new_unimplemented(),
-            try_copy_object: MockMethod::new_unimplemented(),
-            copy_object_to: MockMethod::new_unimplemented(),
+            copy_object: MockMethod::new_fixed(Box::new(|(from, semantics, copy_context)| {
+                use crate::vm::ObjectModel;
+                let bytes = Self::get_size_when_copied(from);
+                let align = Self::get_align_when_copied(from);
+                let offset = Self::get_align_offset_when_copied(from);
+                let dst = copy_context.alloc_copy(from, bytes, align, offset, semantics);
+                let src = <Self as ObjectModel<Self>>::ref_to_object_start(from);
+                unsafe {
+                    std::ptr::copy_nonoverlapping::<u8>(src.to_ptr(), dst.to_mut_ptr(), bytes)
+                };
+                let to = Self::object_start_to_ref(dst);
+                trace!(
+                    "Copy object {} to {} ({:?}, {} bytes)",
+                    from,
+                    to,
+                    semantics,
+                    bytes
+                );
+                copy_context.post_copy(to, bytes, semantics);
+                to
+            })),
+            try_copy_object: MockMethod::new_fixed(Box::new(|(from, semantics, copy_context)| {
+                use crate::vm::ObjectModel;
+                Some(Self::copy(from, semantics, copy_context))
+            })),
+            copy_object_to: MockMethod::new_fixed(Box::new(|(from, to, _region)| {
+                use crate::vm::ObjectModel;
+                let bytes = Self::get_size_when_copied(from);
+                let src = <Self as ObjectModel<Self>>::ref_to_object_start(from);
+                let dst = <Self as ObjectModel<Self>>::ref_to_object_start(to);
+                unsafe { std::ptr::copy::<u8>(src.to_ptr(), dst.to_mut_ptr(), bytes) };
+                dst + bytes
+            })),
             get_object_size: MockMethod::new_unimplemented(),
-            get_object_size_when_copied: MockMethod::new_unimplemented(),
+            get_object_size_when_copied: MockMethod::new_fixed(Box::new(|object| {
+                use crate::vm::ObjectModel;
+                Self::get_current_size(object)
+            })),
             get_object_align_when_copied: MockMethod::new_fixed(Box::new(|_| {
                 std::mem::size_of::<usize>()
             })),
             get_object_align_offset_when_copied: MockMethod::new_fixed(Box::new(|_| 0)),
             get_type_descriptor: MockMethod::new_unimplemented(),
-            get_object_reference_when_copied_to: MockMethod::new_unimplemented(),
+            get_object_reference_when_copied_to: MockMethod::new_fixed(Box::new(|(_from, to)| {
+                ObjectReference::from_raw_address(to + C::OBJECT_REF_OFFSET).unwrap()
+            })),
             ref_to_object_start: MockMethod::new_fixed(Box::new(|object| {
                 object.to_raw_address().sub(C::OBJECT_REF_OFFSET)
             })),
@@ -759,6 +796,10 @@ impl<C: MockVMConfig> crate::vm::Collection<MockVM<C>> for MockVM<C> {
 
     fn create_gc_trigger() -> Box<dyn GCTriggerPolicy<Self>> {
         mock!(create_gc_trigger())
+    }
+
+    fn on_transitive_closure_finished(tls: VMWorkerThread) {
+        mock!(on_transitive_closure_finished(tls))
     }
 }
 
