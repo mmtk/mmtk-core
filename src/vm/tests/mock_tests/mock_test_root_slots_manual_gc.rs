@@ -14,9 +14,11 @@ lazy_static! {
 }
 
 const OBJECT_SIZE: usize = 16;
+/// Stored in the first word of each object, so we can check if the root
+/// points to a correctly copied object after a moving GC.
+const MAGIC: usize = 0xdead_beef;
 
 static ROOT: AtomicUsize = AtomicUsize::new(0);
-static LIVE: AtomicUsize = AtomicUsize::new(0);
 static DEAD: AtomicUsize = AtomicUsize::new(0);
 
 static CHECKED: AtomicBool = AtomicBool::new(false);
@@ -43,6 +45,7 @@ fn alloc_object(fixture: &MutatorFixture) -> ObjectReference {
         AllocationSemantics::Default,
     );
     assert!(!addr.is_zero());
+    unsafe { addr.store(MAGIC) };
     let obj = <MockVM>::object_start_to_ref(addr);
     memory_manager::post_alloc(
         fixture.mutator(),
@@ -64,8 +67,8 @@ pub fn mutator_roots() {
 }
 
 // The test creates two objects, one reachable from a root slot, and the other not reachable.
-// Record is_live/reachable during a GC (process_weak_refs, after the transitive closure and before
-// releasing), and assert them later (asserting and failing in GC threads would cause the process
+// Record is_live/reachable during a GC (on_transitive_closure_finished, after the transitive closure
+// and before compacting and releasing), and assert them later (asserting and failing in GC threads would cause the process
 // to exit -- see panic::set_hook in with_mockvm)
 fn roots_manual_gc(add_root: fn(&MutatorFixture, Address)) {
     with_mockvm(
@@ -73,34 +76,27 @@ fn roots_manual_gc(add_root: fn(&MutatorFixture, Address)) {
             MockVM {
                 get_object_size: MockMethod::new_fixed(Box::new(|_| OBJECT_SIZE)),
                 scan_object: MockMethod::new_fixed(Box::new(|_| {})),
-                process_weak_refs: MockMethod::new_fixed(Box::new(|_| {
-                    let live = load_object(&LIVE);
+                on_transitive_closure_finished: MockMethod::new_fixed(Box::new(|_| {
+                    let live = load_object(&ROOT);
                     let dead = load_object(&DEAD);
                     LIVE_IS_REACHABLE.store(live.is_reachable(), Ordering::SeqCst);
                     LIVE_IS_LIVE.store(live.is_live(), Ordering::SeqCst);
                     DEAD_IS_REACHABLE.store(dead.is_reachable(), Ordering::SeqCst);
                     DEAD_IS_LIVE.store(dead.is_live(), Ordering::SeqCst);
                     CHECKED.store(true, Ordering::SeqCst);
-                    // No more weak reference processing.
-                    false
                 })),
                 ..MockVM::default()
             }
         },
         || {
             MUTATOR.with_fixture(|fixture| {
-                // Skip plans that do not collect garbage, and plans that may move objects, as
-                // the mock VM currently does not implement copying.
-                // TODO: test copying plans in this test
-                let constraints = fixture.mmtk().get_plan().constraints();
-                if !constraints.collects_garbage || constraints.moves_objects {
+                if !fixture.mmtk().get_plan().constraints().collects_garbage {
                     println!("Skip the test for {:?}", *fixture.mmtk().get_options().plan);
                     return;
                 }
 
                 let live = alloc_object(fixture);
                 let dead = alloc_object(fixture);
-                LIVE.store(live.to_raw_address().as_usize(), Ordering::SeqCst);
                 DEAD.store(dead.to_raw_address().as_usize(), Ordering::SeqCst);
                 ROOT.store(live.to_raw_address().as_usize(), Ordering::SeqCst);
 
@@ -119,12 +115,7 @@ fn gc_and_check(fixture: &MutatorFixture, live: ObjectReference, dead: ObjectRef
 
     assert!(
         CHECKED.load(Ordering::SeqCst),
-        "The GC did not call process_weak_refs"
-    );
-    assert_eq!(
-        ROOT.load(Ordering::SeqCst),
-        live.to_raw_address().as_usize(),
-        "The root slot should not be changed"
+        "The GC did not call on_transitive_closure_finished"
     );
     assert!(
         LIVE_IS_REACHABLE.load(Ordering::SeqCst),
@@ -141,5 +132,12 @@ fn gc_and_check(fixture: &MutatorFixture, live: ObjectReference, dead: ObjectRef
     assert!(
         !DEAD_IS_LIVE.load(Ordering::SeqCst),
         "The unrooted object {dead} should not be live"
+    );
+    // The object may have been moved. The root should point to the (new) object.
+    let live = load_object(&ROOT);
+    assert_eq!(
+        unsafe { live.to_object_start::<MockVM>().load::<usize>() },
+        MAGIC,
+        "The root slot should point to the rooted object, but it points to {live}"
     );
 }

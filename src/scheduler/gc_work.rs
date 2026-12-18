@@ -60,6 +60,37 @@ impl<VM: VMBinding> GCWork<VM> for ScheduleCollection {
 
         // Let the plan to schedule collection work
         mmtk.get_plan().schedule_collection(worker.scheduler());
+
+        #[cfg(feature = "mock_test")]
+        {
+            // Notify the binding when the transitive closure finishes, only in pauses that finish the
+            // transitive closure. The pause kind is decided in `schedule_collection`.
+            use crate::plan::Pause;
+            let finishes_closure = match mmtk.get_plan().concurrent() {
+                None => true,
+                Some(plan) => matches!(plan.current_pause(), Some(Pause::Full | Pause::FinalMark)),
+            };
+            if finishes_closure {
+                let bucket = &worker.scheduler().work_buckets[WorkBucketStage::Closure];
+                debug_assert!(
+                    !bucket.has_sentinel(),
+                    "The Closure bucket already has a sentinel"
+                );
+                bucket.set_sentinel(Box::new(OnTransitiveClosureFinished));
+            }
+        }
+    }
+}
+
+/// The sentinel of the `Closure` work bucket for mock tests. It calls
+/// [`Collection::on_transitive_closure_finished`].
+#[cfg(feature = "mock_test")]
+pub(crate) struct OnTransitiveClosureFinished;
+
+#[cfg(feature = "mock_test")]
+impl<VM: VMBinding> GCWork<VM> for OnTransitiveClosureFinished {
+    fn do_work(&mut self, worker: &mut GCWorker<VM>, _mmtk: &'static MMTK<VM>) {
+        <VM as VMBinding>::VMCollection::on_transitive_closure_finished(worker.tls);
     }
 }
 
