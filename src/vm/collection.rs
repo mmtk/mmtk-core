@@ -203,12 +203,14 @@ pub trait Collection<VM: VMBinding> {
         unimplemented!()
     }
 
-    /// Called by a GC worker when the transitive closure from the roots finishes in a GC, i.e.
-    /// when the `Closure` work bucket is drained, and before reference processing, compaction and
-    /// releasing. This is only available for mock tests, which can check object liveness here.
+    /// Called by a GC worker at a point in a GC where mock tests can check object liveness. This
+    /// is only available for mock tests.
     ///
-    /// This is only called in pauses that finish the transitive closure. It is not called in
-    /// pauses that do not, such as the initial mark pause of a concurrent plan.
+    /// When this is called, [`crate::util::ObjectReference::is_live`] and
+    /// [`crate::util::ObjectReference::is_reachable`] return whether an object is *strongly*
+    /// reachable in this GC, and no object has been released. This is called before weak
+    /// reference processing, so the liveness of objects that are only reachable from weak
+    /// references (including finalizable objects) is not determined yet.
     #[cfg(feature = "mock_test")]
-    fn on_transitive_closure_finished(_tls: VMWorkerThread) {}
+    fn on_liveness_determined(_tls: VMWorkerThread) {}
 }

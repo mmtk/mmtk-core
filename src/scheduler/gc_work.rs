@@ -63,8 +63,7 @@ impl<VM: VMBinding> GCWork<VM> for ScheduleCollection {
 
         #[cfg(feature = "mock_test")]
         {
-            // Notify the binding when the transitive closure finishes, only in pauses that finish the
-            // transitive closure. The pause kind is decided in `schedule_collection`.
+            // Call `on_liveness_determined` when the closure finishes
             use crate::plan::Pause;
             let finishes_closure = match mmtk.get_plan().concurrent() {
                 None => true,
@@ -76,21 +75,22 @@ impl<VM: VMBinding> GCWork<VM> for ScheduleCollection {
                     !bucket.has_sentinel(),
                     "The Closure bucket already has a sentinel"
                 );
-                bucket.set_sentinel(Box::new(OnTransitiveClosureFinished));
+                // At this point, only strong reachability is determined.
+                bucket.set_sentinel(Box::new(OnLivenessDetermined));
             }
         }
     }
 }
 
 /// The sentinel of the `Closure` work bucket for mock tests. It calls
-/// [`Collection::on_transitive_closure_finished`].
+/// [`Collection::on_liveness_determined`].
 #[cfg(feature = "mock_test")]
-pub(crate) struct OnTransitiveClosureFinished;
+pub(crate) struct OnLivenessDetermined;
 
 #[cfg(feature = "mock_test")]
-impl<VM: VMBinding> GCWork<VM> for OnTransitiveClosureFinished {
+impl<VM: VMBinding> GCWork<VM> for OnLivenessDetermined {
     fn do_work(&mut self, worker: &mut GCWorker<VM>, _mmtk: &'static MMTK<VM>) {
-        <VM as VMBinding>::VMCollection::on_transitive_closure_finished(worker.tls);
+        <VM as VMBinding>::VMCollection::on_liveness_determined(worker.tls);
     }
 }
 

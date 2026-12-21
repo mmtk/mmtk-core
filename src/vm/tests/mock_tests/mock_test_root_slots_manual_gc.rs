@@ -67,16 +67,15 @@ pub fn mutator_roots() {
 }
 
 // The test creates two objects, one reachable from a root slot, and the other not reachable.
-// Record is_live/reachable during a GC (on_transitive_closure_finished, after the transitive closure
-// and before compacting and releasing), and assert them later (asserting and failing in GC threads would cause the process
-// to exit -- see panic::set_hook in with_mockvm)
+// Record is_live/reachable during a GC (on_liveness_determined), and assert them later (asserting and failing in GC threads
+// would cause the process to exit -- see panic::set_hook in with_mockvm)
 fn roots_manual_gc(add_root: fn(&MutatorFixture, Address)) {
     with_mockvm(
         || -> MockVM {
             MockVM {
                 get_object_size: MockMethod::new_fixed(Box::new(|_| OBJECT_SIZE)),
                 scan_object: MockMethod::new_fixed(Box::new(|_| {})),
-                on_transitive_closure_finished: MockMethod::new_fixed(Box::new(|_| {
+                on_liveness_determined: MockMethod::new_fixed(Box::new(|_| {
                     let live = load_object(&ROOT);
                     let dead = load_object(&DEAD);
                     LIVE_IS_REACHABLE.store(live.is_reachable(), Ordering::SeqCst);
@@ -115,7 +114,7 @@ fn gc_and_check(fixture: &MutatorFixture, live: ObjectReference, dead: ObjectRef
 
     assert!(
         CHECKED.load(Ordering::SeqCst),
-        "The GC did not call on_transitive_closure_finished"
+        "The GC did not call on_liveness_determined"
     );
     assert!(
         LIVE_IS_REACHABLE.load(Ordering::SeqCst),

@@ -405,7 +405,7 @@ pub struct MockVM<C: MockVMConfig = DefaultMockVMConfig> {
     pub post_forwarding: MockMethod<VMWorkerThread, ()>,
     pub vm_live_bytes: MockMethod<(), usize>,
     pub create_gc_trigger: MockMethod<(), Box<dyn GCTriggerPolicy<Self>>>,
-    pub on_transitive_closure_finished: MockMethod<VMWorkerThread, ()>,
+    pub on_liveness_determined: MockMethod<VMWorkerThread, ()>,
     // object model
     pub copy_object: MockMethod<
         (
@@ -606,7 +606,7 @@ impl<C: MockVMConfig> Default for MockVM<C> {
             post_forwarding: MockMethod::new_default(),
             vm_live_bytes: MockMethod::new_default(),
             create_gc_trigger: MockMethod::new_unimplemented(),
-            on_transitive_closure_finished: MockMethod::new_default(),
+            on_liveness_determined: MockMethod::new_default(),
 
             copy_object: MockMethod::new_fixed(Box::new(|(from, semantics, copy_context)| {
                 use crate::vm::ObjectModel;
@@ -798,8 +798,8 @@ impl<C: MockVMConfig> crate::vm::Collection<MockVM<C>> for MockVM<C> {
         mock!(create_gc_trigger())
     }
 
-    fn on_transitive_closure_finished(tls: VMWorkerThread) {
-        mock!(on_transitive_closure_finished(tls))
+    fn on_liveness_determined(tls: VMWorkerThread) {
+        mock!(on_liveness_determined(tls))
     }
 }
 
