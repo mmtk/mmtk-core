@@ -202,4 +202,15 @@
 <a href=#202 id=202 data-nosnippet>202</a>    </span><span class="kw">fn </span>create_gc_trigger() -&gt; Box&lt;<span class="kw">dyn </span>GCTriggerPolicy&lt;VM&gt;&gt; {
 <a href=#203 id=203 data-nosnippet>203</a>        <span class="macro">unimplemented!</span>()
 <a href=#204 id=204 data-nosnippet>204</a>    }
-<a href=#205 id=205 data-nosnippet>205</a>}</code></pre></div></section></main></body></html>
+<a href=#205 id=205 data-nosnippet>205</a>
+<a href=#206 id=206 data-nosnippet>206</a>    <span class="doccomment">/// Called by a GC worker at a point in a GC where mock tests can check object liveness. This
+<a href=#207 id=207 data-nosnippet>207</a>    /// is only available for mock tests.
+<a href=#208 id=208 data-nosnippet>208</a>    ///
+<a href=#209 id=209 data-nosnippet>209</a>    /// When this is called, [`crate::util::ObjectReference::is_live`] and
+<a href=#210 id=210 data-nosnippet>210</a>    /// [`crate::util::ObjectReference::is_reachable`] return whether an object is *strongly*
+<a href=#211 id=211 data-nosnippet>211</a>    /// reachable in this GC, and no object has been released. This is called before weak
+<a href=#212 id=212 data-nosnippet>212</a>    /// reference processing, so the liveness of objects that are only reachable from weak
+<a href=#213 id=213 data-nosnippet>213</a>    /// references (including finalizable objects) is not determined yet.
+<a href=#214 id=214 data-nosnippet>214</a>    </span><span class="attr">#[cfg(feature = <span class="string">"mock_test"</span>)]
+<a href=#215 id=215 data-nosnippet>215</a>    </span><span class="kw">fn </span>on_liveness_determined(_tls: VMWorkerThread) {}
+<a href=#216 id=216 data-nosnippet>216</a>}</code></pre></div></section></main></body></html>
