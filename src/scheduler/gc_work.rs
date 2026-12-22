@@ -60,6 +60,37 @@ impl<VM: VMBinding> GCWork<VM> for ScheduleCollection {
 
         // Let the plan to schedule collection work
         mmtk.get_plan().schedule_collection(worker.scheduler());
+
+        #[cfg(feature = "mock_test")]
+        {
+            // Call `on_liveness_determined` when the closure finishes
+            use crate::plan::Pause;
+            let finishes_closure = match mmtk.get_plan().concurrent() {
+                None => true,
+                Some(plan) => matches!(plan.current_pause(), Some(Pause::Full | Pause::FinalMark)),
+            };
+            if finishes_closure {
+                let bucket = &worker.scheduler().work_buckets[WorkBucketStage::Closure];
+                debug_assert!(
+                    !bucket.has_sentinel(),
+                    "The Closure bucket already has a sentinel"
+                );
+                // At this point, only strong reachability is determined.
+                bucket.set_sentinel(Box::new(OnLivenessDetermined));
+            }
+        }
+    }
+}
+
+/// The sentinel of the `Closure` work bucket for mock tests. It calls
+/// [`Collection::on_liveness_determined`].
+#[cfg(feature = "mock_test")]
+pub(crate) struct OnLivenessDetermined;
+
+#[cfg(feature = "mock_test")]
+impl<VM: VMBinding> GCWork<VM> for OnLivenessDetermined {
+    fn do_work(&mut self, worker: &mut GCWorker<VM>, _mmtk: &'static MMTK<VM>) {
+        <VM as VMBinding>::VMCollection::on_liveness_determined(worker.tls);
     }
 }
 

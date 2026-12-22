@@ -202,4 +202,15 @@ pub trait Collection<VM: VMBinding> {
     fn create_gc_trigger() -> Box<dyn GCTriggerPolicy<VM>> {
         unimplemented!()
     }
+
+    /// Called by a GC worker at a point in a GC where mock tests can check object liveness. This
+    /// is only available for mock tests.
+    ///
+    /// When this is called, [`crate::util::ObjectReference::is_live`] and
+    /// [`crate::util::ObjectReference::is_reachable`] return whether an object is *strongly*
+    /// reachable in this GC, and no object has been released. This is called before weak
+    /// reference processing, so the liveness of objects that are only reachable from weak
+    /// references (including finalizable objects) is not determined yet.
+    #[cfg(feature = "mock_test")]
+    fn on_liveness_determined(_tls: VMWorkerThread) {}
 }
