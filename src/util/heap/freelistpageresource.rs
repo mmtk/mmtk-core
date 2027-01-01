@@ -1,5 +1,9 @@
+use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
 
+use super::decommit::{
+    decommit_page_range, is_cancelled, now_nanos, DecommitResult, RETRY_BACKOFF_NS,
+};
 use super::layout::vm_layout::PAGES_IN_CHUNK;
 use super::layout::VMMap;
 use super::pageresource::{PRAllocFail, PRAllocResult};
@@ -38,6 +42,74 @@ struct FreeListPageResourceSync {
     pages_currently_on_freelist: usize,
     start: Address,
     highwater_mark: i32,
+    /// Disjoint, coalesced committed-free intervals `[start, end)` keyed by `start`, paired with
+    /// `(end, idle_since_ns)`.
+    pending_decommit: BTreeMap<Address, (Address, u64)>,
+}
+
+impl FreeListPageResourceSync {
+    /// Remove or split any pending-decommit intervals overlapping `[range_start, range_end)`.
+    fn clip_pending_decommit(&mut self, range_start: Address, range_end: Address) {
+        if self.pending_decommit.is_empty() || range_end <= range_start {
+            return;
+        }
+
+        let mut to_remove = Vec::new();
+        let mut to_insert = Vec::new();
+
+        // At most one interval starting strictly before `range_start` can overlap `range_start`.
+        if let Some((&prev_start, &(prev_end, prev_since))) =
+            self.pending_decommit.range(..range_start).next_back()
+        {
+            if prev_end > range_start {
+                to_remove.push(prev_start);
+                to_insert.push((prev_start, (range_start, prev_since)));
+                if prev_end > range_end {
+                    to_insert.push((range_end, (prev_end, prev_since)));
+                }
+            }
+        }
+
+        for (&start, &(end, since)) in self.pending_decommit.range(range_start..range_end) {
+            to_remove.push(start);
+            if end > range_end {
+                to_insert.push((range_end, (end, since)));
+            }
+        }
+
+        for k in to_remove {
+            self.pending_decommit.remove(&k);
+        }
+        for (k, v) in to_insert {
+            self.pending_decommit.insert(k, v);
+        }
+    }
+
+    /// Record `[start, end)` as committed-free as of `idle_since_ns`, coalescing immediately
+    /// adjacent pending intervals using `max(idle_since_ns)` so no newly freed page is ever
+    /// decommitted early.
+    fn record_pending_decommit(&mut self, mut start: Address, mut end: Address, mut since: u64) {
+        if end <= start {
+            return;
+        }
+        self.clip_pending_decommit(start, end);
+
+        if let Some((&prev_start, &(prev_end, prev_since))) =
+            self.pending_decommit.range(..start).next_back()
+        {
+            if prev_end == start {
+                self.pending_decommit.remove(&prev_start);
+                start = prev_start;
+                since = since.max(prev_since);
+            }
+        }
+        if let Some(&(next_end, next_since)) = self.pending_decommit.get(&end) {
+            self.pending_decommit.remove(&end);
+            end = next_end;
+            since = since.max(next_since);
+        }
+        self.pending_decommit.insert(start, (end, since));
+    }
 }
 
 impl<VM: VMBinding> PageResource<VM> for FreeListPageResource<VM> {
@@ -109,6 +181,8 @@ impl<VM: VMBinding> PageResource<VM> for FreeListPageResource<VM> {
         }
 
         let rtn = sync.start + conversions::pages_to_bytes(page_offset as _);
+        let bytes = conversions::pages_to_bytes(required_pages);
+        sync.clip_pending_decommit(rtn, rtn + bytes);
         // The meta-data portion of reserved Pages was committed above.
         self.commit_pages(reserved_pages, required_pages, tls);
         if self.protect_memory_on_release.is_some() {
@@ -140,6 +214,56 @@ impl<VM: VMBinding> PageResource<VM> for FreeListPageResource<VM> {
             new_chunk,
         })
     }
+
+    fn decommit_idle_pages(
+        &self,
+        now_ns: u64,
+        delay_ns: u64,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> DecommitResult {
+        if self.protect_memory_on_release.is_some() || is_cancelled(cancel) {
+            return DecommitResult::empty();
+        }
+        let mut sync = self.sync.lock().unwrap();
+        if sync.pending_decommit.is_empty() {
+            return DecommitResult::empty();
+        }
+        let mut res = DecommitResult::empty();
+        let mut eligible = Vec::new();
+        for (&start, &(end, idle_since_ns)) in &sync.pending_decommit {
+            let elapsed = now_ns.saturating_sub(idle_since_ns);
+            if elapsed >= delay_ns {
+                eligible.push((start, end));
+            } else {
+                res.pending_bytes = res.pending_bytes.saturating_add(end - start);
+                let rem = delay_ns - elapsed;
+                if rem < res.next_eligible_in_ns {
+                    res.next_eligible_in_ns = rem;
+                }
+            }
+        }
+        for (start, end) in eligible {
+            if is_cancelled(cancel) {
+                break;
+            }
+            match decommit_page_range(start, end - start) {
+                Ok(n) => {
+                    sync.pending_decommit.remove(&start);
+                    res.decommitted_bytes = res.decommitted_bytes.saturating_add(n);
+                }
+                Err(_) => {
+                    // Retain entry with refreshed timestamp so retry backs off instead of dropping.
+                    sync.pending_decommit.insert(start, (end, now_ns));
+                    res.pending_bytes = res.pending_bytes.saturating_add(end - start);
+                    let backoff = delay_ns.max(RETRY_BACKOFF_NS);
+                    if backoff < res.next_eligible_in_ns {
+                        res.next_eligible_in_ns = backoff;
+                    }
+                }
+            }
+        }
+        res
+    }
 }
 
 impl<VM: VMBinding> FreeListPageResource<VM> {
@@ -166,6 +290,7 @@ impl<VM: VMBinding> FreeListPageResource<VM> {
                 pages_currently_on_freelist: if growable { 0 } else { pages },
                 start: actual_start,
                 highwater_mark: UNINITIALIZED_WATER_MARK,
+                pending_decommit: BTreeMap::new(),
             }),
             _p: PhantomData,
             protect_memory_on_release: None,
@@ -204,6 +329,7 @@ impl<VM: VMBinding> FreeListPageResource<VM> {
                 pages_currently_on_freelist: 0,
                 start,
                 highwater_mark: UNINITIALIZED_WATER_MARK,
+                pending_decommit: BTreeMap::new(),
             }),
             _p: PhantomData,
             protect_memory_on_release: None,
@@ -322,6 +448,8 @@ impl<VM: VMBinding> FreeListPageResource<VM> {
             sync.pages_currently_on_freelist -= PAGES_IN_CHUNK;
         }
         /* now return the address space associated with the chunk for global reuse */
+        let chunk_bytes = num_chunks << LOG_BYTES_IN_CHUNK;
+        sync.clip_pending_decommit(chunk, chunk + chunk_bytes);
 
         self.common.release_discontiguous_chunks(chunk);
     }
@@ -357,6 +485,10 @@ impl<VM: VMBinding> FreeListPageResource<VM> {
         self.common.accounting.release(pages as _);
         let freed = sync.free_list.free(page_offset as _, true);
         sync.pages_currently_on_freelist += pages as usize;
+        if self.protect_memory_on_release.is_none() {
+            let bytes = conversions::pages_to_bytes(pages as usize);
+            sync.record_pending_decommit(first, first + bytes, now_nanos());
+        }
         if !self.common.contiguous {
             // only discontiguous spaces use chunks
             self.release_free_chunks(first, freed as _, &mut sync);

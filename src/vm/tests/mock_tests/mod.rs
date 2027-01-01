@@ -40,6 +40,10 @@ mod mock_test_barrier_slow_path_assertion;
 #[cfg(feature = "vo_bit")]
 mod mock_test_conservatism;
 mod mock_test_debug_get_object_info;
+#[cfg(target_pointer_width = "64")]
+mod mock_test_decommit_immix_los;
+#[cfg(target_pointer_width = "64")]
+mod mock_test_decommit_semispace_copy;
 mod mock_test_enable_collection_without_disable;
 mod mock_test_gc;
 #[cfg(target_os = "linux")]

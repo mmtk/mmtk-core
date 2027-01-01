@@ -1032,7 +1032,12 @@ options! {
     /// consider splitting. Early generations are small and near the roots, where splitting costs a
     /// work packet and buys little; the chain only gets long enough to matter further down. Zero
     /// considers every generation.
-    lxr_min_packet_split_depth: usize               [always_valid] = 16
+    lxr_min_packet_split_depth: usize               [always_valid] = 16,
+    /// Enable idle-time decommitting of empty pages, blocks, and regions back to the OS across all plans.
+    uncommit: bool                                  [always_valid] = true,
+    /// Minimum idle duration (in milliseconds) an empty page extent, block, or region must remain
+    /// unused before being decommitted back to the OS. `0` decommits immediately.
+    uncommit_delay_ms: usize                        [always_valid] = 5000
 }
 
 #[cfg(test)]

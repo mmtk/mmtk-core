@@ -577,6 +577,7 @@ impl<VM: VMBinding> GCWorkScheduler<VM> {
             if worker.mmtk.state.gc_status.load() == crate::global_state::GcStatus::InConcurrentGC {
                 let plan = worker.mmtk.get_plan().concurrent().unwrap();
                 plan.on_concurrent_work_drained();
+                worker.mmtk.on_gc_activity_for_uncommit();
             }
             // Park this worker, too.
             return LastParkedResult::ParkSelf;
@@ -739,6 +740,7 @@ impl<VM: VMBinding> GCWorkScheduler<VM> {
             mmtk.stats.end_gc();
         }
         <VM as VMBinding>::VMCollection::resume_mutators(worker.tls);
+        mmtk.on_gc_activity_for_uncommit();
 
         concurrent_work_scheduled
     }

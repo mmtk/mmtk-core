@@ -1,3 +1,6 @@
+use super::decommit::{
+    decommit_page_range, is_cancelled, now_nanos, DecommitResult, RETRY_BACKOFF_NS,
+};
 use super::pageresource::{PRAllocFail, PRAllocResult};
 use super::{FreeListPageResource, PageResource};
 use crate::util::address::Address;
@@ -55,6 +58,16 @@ impl<VM: VMBinding, B: Region> PageResource<VM> for BlockPageResource<VM, B> {
     fn get_available_physical_pages(&self) -> usize {
         let _sync = self.sync.lock().unwrap();
         self.flpr.get_available_physical_pages()
+    }
+
+    fn decommit_idle_pages(
+        &self,
+        now_ns: u64,
+        delay_ns: u64,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> DecommitResult {
+        self.block_queue
+            .decommit_idle_blocks(&self.sync, now_ns, delay_ns, cancel)
     }
 }
 
@@ -117,14 +130,18 @@ impl<VM: VMBinding, B: Region> BlockPageResource<VM, B> {
         assert!(start.is_aligned_to(BYTES_IN_CHUNK));
         // 2. Take the first block int the chunk as the allocation result
         let first_block = start;
-        // 3. Push all remaining blocks to one or more block lists
+        // 3. Push all remaining blocks to one or more block lists.
+        // Contiguous `BlockPageResource` never returns chunks to `flpr`, so fresh chunks
+        // are untouched OS pages, while discontiguous `Map32` chunks may be recycled
+        // from another space and must stay eligible for idle decommit.
+        let untouched = self.common().contiguous;
         let last_block = start + BYTES_IN_CHUNK;
         let mut array = BlockQueue::new();
         let mut cursor = start + B::BYTES;
         while cursor < last_block {
             let result = unsafe { array.push_relaxed(B::from_aligned_address(cursor)) };
             if let Err(block) = result {
-                self.block_queue.add_global_array(array);
+                self.block_queue.add_global_array(array, untouched);
                 array = BlockQueue::new();
                 let result2 = unsafe { array.push_relaxed(block) };
                 debug_assert!(result2.is_ok());
@@ -133,7 +150,7 @@ impl<VM: VMBinding, B: Region> BlockPageResource<VM, B> {
         }
         debug_assert!(!array.is_empty());
         // 4. Push the block list to the global pool
-        self.block_queue.add_global_array(array);
+        self.block_queue.add_global_array(array, untouched);
         // Finish slow-allocation
         self.commit_pages(reserved_pages, required_pages, tls);
         Result::Ok(PRAllocResult {
@@ -183,6 +200,11 @@ impl<VM: VMBinding, B: Region> BlockPageResource<VM, B> {
 struct BlockQueue<B: Region> {
     /// The number of elements in the queue.
     cursor: AtomicUsize,
+    /// Monotonic timestamp when this queue entered the global free pool.
+    idle_since_ns: u64,
+    /// True once all blocks in this queue are either never-touched OS pages or have already been
+    /// advised back to the OS via `decommit_page_range`.
+    decommitted: bool,
     /// The underlying data storage.
     ///
     /// -   `UnsafeCell<T>`: It may be accessed by multiple threads.
@@ -203,8 +225,15 @@ impl<B: Region> BlockQueue<B> {
         let data = UnsafeCell::new(boxed_slice);
         Self {
             cursor: AtomicUsize::new(0),
+            idle_since_ns: 0,
+            decommitted: false,
             data,
         }
+    }
+
+    fn mark_idle(&mut self, now_ns: u64) {
+        self.idle_since_ns = now_ns;
+        self.decommitted = false;
     }
 }
 
@@ -320,10 +349,18 @@ impl<B: Region> BlockPool<B> {
         }
     }
 
-    /// Add a BlockArray to the global pool
-    fn add_global_array(&self, array: BlockQueue<B>) {
+    /// Add a BlockArray to the global pool.
+    ///
+    /// When `untouched` is true (never written OS pages in a contiguous space) will mark
+    /// it as already decommited to avoid redundant madvise syscalls.
+    fn add_global_array(&self, mut array: BlockQueue<B>, untouched: bool) {
+        if untouched {
+            array.decommitted = true;
+        } else {
+            array.mark_idle(now_nanos());
+        }
         self.count.fetch_add(array.len(), Ordering::SeqCst);
-        self.global_freed_blocks.write().push(array);
+        self.global_freed_blocks.write().insert(0, array);
     }
 
     /// Push a block to the thread-local queue
@@ -339,8 +376,9 @@ impl<B: Region> BlockPool<B> {
             let queue = BlockQueue::new();
             let result = unsafe { queue.push_relaxed(block) };
             debug_assert!(result.is_ok());
-            let old_queue = self.worker_local_freed_blocks[id].replace(queue);
+            let mut old_queue = self.worker_local_freed_blocks[id].replace(queue);
             assert!(!old_queue.is_empty());
+            old_queue.mark_idle(now_nanos());
             self.global_freed_blocks.write().push(old_queue);
         }
     }
@@ -380,8 +418,9 @@ impl<B: Region> BlockPool<B> {
     /// Flush a given thread-local queue to the global pool
     fn flush(&self, id: usize) {
         if !self.worker_local_freed_blocks[id].is_empty() {
-            let queue = self.worker_local_freed_blocks[id].replace(BlockQueue::new());
+            let mut queue = self.worker_local_freed_blocks[id].replace(BlockQueue::new());
             if !queue.is_empty() {
+                queue.mark_idle(now_nanos());
                 self.global_freed_blocks.write().push(queue)
             }
         }
@@ -413,5 +452,177 @@ impl<B: Region> BlockPool<B> {
         for array in &self.worker_local_freed_blocks {
             array.iterate_blocks(f);
         }
+    }
+
+    /// Decommit `BlockQueue`s in the global free pool that have remained idle for at least
+    /// `delay_ns` nanoseconds as of `now_ns`.
+    fn decommit_idle_blocks(
+        &self,
+        sync: &Mutex<()>,
+        now_ns: u64,
+        delay_ns: u64,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> DecommitResult {
+        let mut res = DecommitResult::empty();
+        if self.len() == 0 || is_cancelled(cancel) {
+            return res;
+        }
+
+        let max_queues = self.global_freed_blocks.read().len();
+        let mut scan_idx = 0usize;
+        for _ in 0..max_queues {
+            if is_cancelled(cancel) {
+                return res;
+            }
+            let _sync_guard = sync.lock().unwrap();
+            let detached = {
+                let mut global = self.global_freed_blocks.write();
+                let mut found = None;
+                while scan_idx < global.len() {
+                    if global[scan_idx].is_empty() {
+                        global.remove(scan_idx);
+                        continue;
+                    }
+                    if global[scan_idx].decommitted {
+                        scan_idx += 1;
+                        continue;
+                    }
+                    let elapsed = now_ns.saturating_sub(global[scan_idx].idle_since_ns);
+                    if elapsed >= delay_ns {
+                        let q = global.remove(scan_idx);
+                        self.count.fetch_sub(q.len(), Ordering::SeqCst);
+                        found = Some(q);
+                        break;
+                    } else {
+                        res.pending_bytes = res
+                            .pending_bytes
+                            .saturating_add(global[scan_idx].len() * B::BYTES);
+                        let rem = delay_ns - elapsed;
+                        if rem < res.next_eligible_in_ns {
+                            res.next_eligible_in_ns = rem;
+                        }
+                        scan_idx += 1;
+                    }
+                }
+                found
+            };
+
+            let Some(mut q) = detached else {
+                break;
+            };
+
+            let q_len = q.len();
+            let mut all_ok = true;
+            let mut cancelled_mid_queue = false;
+            for i in 0..q_len {
+                if is_cancelled(cancel) {
+                    cancelled_mid_queue = true;
+                    break;
+                }
+                let block = q.get_entry(i);
+                match decommit_page_range(block.start(), B::BYTES) {
+                    Ok(n) => {
+                        res.decommitted_bytes = res.decommitted_bytes.saturating_add(n);
+                    }
+                    Err(_) => {
+                        all_ok = false;
+                    }
+                }
+            }
+            if !cancelled_mid_queue {
+                if all_ok {
+                    q.decommitted = true;
+                } else {
+                    q.idle_since_ns = now_ns;
+                    res.pending_bytes = res.pending_bytes.saturating_add(q_len * B::BYTES);
+                    let backoff = delay_ns.max(RETRY_BACKOFF_NS);
+                    if backoff < res.next_eligible_in_ns {
+                        res.next_eligible_in_ns = backoff;
+                    }
+                }
+            }
+            {
+                let mut global = self.global_freed_blocks.write();
+                global.insert(0, q);
+                self.count.fetch_add(q_len, Ordering::SeqCst);
+            }
+            if cancelled_mid_queue {
+                return res;
+            }
+
+            scan_idx += 1;
+        }
+
+        if is_cancelled(cancel) {
+            return res;
+        }
+
+        let _sync_guard = sync.lock().unwrap();
+        let detached_head = {
+            let mut head = self.head_global_freed_blocks.write();
+            if let Some(q) = head.as_ref() {
+                let q_len = q.len();
+                if q_len == 0 {
+                    *head = None;
+                    None
+                } else if q.decommitted {
+                    None
+                } else {
+                    let elapsed = now_ns.saturating_sub(q.idle_since_ns);
+                    if elapsed >= delay_ns {
+                        let taken = head.take().unwrap();
+                        self.count.fetch_sub(q_len, Ordering::SeqCst);
+                        Some(taken)
+                    } else {
+                        res.pending_bytes = res.pending_bytes.saturating_add(q_len * B::BYTES);
+                        let rem = delay_ns - elapsed;
+                        if rem < res.next_eligible_in_ns {
+                            res.next_eligible_in_ns = rem;
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(mut q) = detached_head {
+            let q_len = q.len();
+            let mut all_ok = true;
+            let mut cancelled_mid_queue = false;
+            for i in 0..q_len {
+                if is_cancelled(cancel) {
+                    cancelled_mid_queue = true;
+                    break;
+                }
+                let block = q.get_entry(i);
+                match decommit_page_range(block.start(), B::BYTES) {
+                    Ok(n) => {
+                        res.decommitted_bytes = res.decommitted_bytes.saturating_add(n);
+                    }
+                    Err(_) => {
+                        all_ok = false;
+                    }
+                }
+            }
+            if !cancelled_mid_queue {
+                if all_ok {
+                    q.decommitted = true;
+                } else {
+                    q.idle_since_ns = now_ns;
+                    res.pending_bytes = res.pending_bytes.saturating_add(q_len * B::BYTES);
+                    let backoff = delay_ns.max(RETRY_BACKOFF_NS);
+                    if backoff < res.next_eligible_in_ns {
+                        res.next_eligible_in_ns = backoff;
+                    }
+                }
+            }
+            let mut global = self.global_freed_blocks.write();
+            global.insert(0, q);
+            self.count.fetch_add(q_len, Ordering::SeqCst);
+        }
+
+        res
     }
 }
