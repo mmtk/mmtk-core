@@ -1021,3 +1021,27 @@ pub fn add_work_packets<VM: VMBinding>(
 ) {
     mmtk.scheduler.work_buckets[bucket].bulk_add(packets)
 }
+
+/// Advise the OS to reclaim physical pages backing empty free blocks, regions, and extents
+/// across all spaces in this plan that have remained unused for at least `options.uncommit_delay_ms`.
+///
+/// Returns the number of physical bytes advised back to the OS in this pass (or `0` when
+/// `options.uncommit` is disabled).
+pub fn decommit_idle_memory<VM: VMBinding>(mmtk: &MMTK<VM>) -> usize {
+    mmtk.decommit_idle_memory().decommitted_bytes
+}
+
+/// Immediately advise the OS to reclaim physical pages backing all currently idle empty blocks,
+/// regions, and extents across all spaces in this plan, ignoring both `options.uncommit` and
+/// `options.uncommit_delay_ms` (for explicit on-demand memory trims).
+///
+/// Returns the number of physical bytes advised back to the OS in this pass.
+pub fn decommit_idle_memory_force<VM: VMBinding>(mmtk: &MMTK<VM>) -> usize {
+    mmtk.decommit_idle_memory_with_delay(std::time::Duration::ZERO)
+        .decommitted_bytes
+}
+
+/// Cumulative physical bytes advised back to the OS across all spaces in this MMTk instance.
+pub fn total_decommitted_bytes<VM: VMBinding>(mmtk: &MMTK<VM>) -> usize {
+    mmtk.total_decommitted_bytes()
+}

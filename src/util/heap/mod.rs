@@ -3,6 +3,7 @@ mod accounting;
 pub(crate) mod layout;
 pub(crate) mod blockpageresource;
 pub(crate) mod chunk_map;
+pub(crate) mod decommit;
 pub(crate) mod externalpageresource;
 pub(crate) mod freelistpageresource;
 pub(crate) mod gc_trigger;
@@ -15,6 +16,7 @@ mod vmrequest;
 
 pub(crate) use self::accounting::PageAccounting;
 pub(crate) use self::blockpageresource::BlockPageResource;
+pub use self::decommit::DecommitResult;
 pub(crate) use self::freelistpageresource::FreeListPageResource;
 pub use self::gc_trigger::GCTriggerPolicy;
 pub use self::gc_trigger::SpaceStats;

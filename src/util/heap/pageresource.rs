@@ -4,6 +4,7 @@ use crate::util::freelist::FreeList;
 use crate::util::opaque_pointer::*;
 use std::sync::Mutex;
 
+use super::decommit::DecommitResult;
 use super::layout::VMMap;
 use crate::util::heap::space_descriptor::SpaceDescriptor;
 use crate::util::heap::PageAccounting;
@@ -108,6 +109,19 @@ pub trait PageResource<VM: VMBinding>: 'static {
     // `start` is the computed start address.  By default, this does nothing.
     fn update_discontiguous_start(&mut self, _start: Address) {
         // Do nothing.
+    }
+
+    /// Advise the OS to reclaim physical pages backing empty free blocks, regions, or extents
+    /// that have remained unused for at least `delay_ns` nanoseconds as of `now_ns`.
+    /// When `cancel` is set to `true`, stops early between units so `shutdown()` / `prepare_to_fork()`
+    /// never blocks on a full decommit pass.
+    fn decommit_idle_pages(
+        &self,
+        _now_ns: u64,
+        _delay_ns: u64,
+        _cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> DecommitResult {
+        DecommitResult::empty()
     }
 }
 

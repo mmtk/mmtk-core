@@ -10,6 +10,7 @@ use crate::util::address::ObjectReference;
 #[cfg(feature = "analysis")]
 use crate::util::analysis::AnalysisManager;
 use crate::util::finalizable_processor::FinalizableProcessor;
+use crate::util::heap::decommit::{now_nanos, DecommitResult, IdleUncommitThread};
 use crate::util::heap::gc_trigger::GCTrigger;
 use crate::util::heap::layout::heap_parameters::MAX_SPACES;
 use crate::util::heap::layout::vm_layout::{vm_layout, VMLayout};
@@ -32,9 +33,10 @@ use std::collections::HashMap;
 use std::default::Default;
 #[cfg(feature = "sanity")]
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 
 lazy_static! {
     // I am not sure if we should include these mmappers as part of MMTk struct.
@@ -132,6 +134,10 @@ pub struct MMTK<VM: VMBinding> {
     /// Analysis counters. The feature analysis allows us to periodically stop the world and collect some statistics.
     #[cfg(feature = "analysis")]
     pub(crate) analysis_manager: Arc<AnalysisManager<VM>>,
+    /// Lazy background thread that decommits idle empty pages/blocks/regions after `uncommit_delay_ms`.
+    pub(crate) idle_uncommit: IdleUncommitThread,
+    /// Cumulative physical bytes advised back to the OS via idle-time page decommit.
+    pub(crate) total_decommitted_bytes: AtomicUsize,
 }
 
 unsafe impl<VM: VMBinding> Sync for MMTK<VM> {}
@@ -241,6 +247,8 @@ impl<VM: VMBinding> MMTK<VM> {
             analysis_manager: Arc::new(AnalysisManager::new(stats.clone())),
             gc_trigger,
             stats,
+            idle_uncommit: IdleUncommitThread::default(),
+            total_decommitted_bytes: AtomicUsize::new(0),
         }
     }
 
@@ -265,12 +273,17 @@ impl<VM: VMBinding> MMTK<VM> {
         self.scheduler.spawn_gc_threads(self, tls);
         self.state.gc_status.set_initialized();
         probe!(mmtk, collection_initialized);
+        if *self.options.uncommit && self.get_plan().constraints().collects_garbage {
+            self.idle_uncommit.start(self);
+        }
     }
 
     /// Shut down all GC worker threads.
     pub fn shutdown(&'static self) {
         if self.state.is_initialized() {
+            self.idle_uncommit.disable();
             self.scheduler.shutdown_gc_threads();
+            self.idle_uncommit.stop();
             self.state.gc_status.set_uninitialized();
         }
     }
@@ -318,7 +331,9 @@ impl<VM: VMBinding> MMTK<VM> {
             "MMTk collection has not been initialized, yet (was initialize_collection() called before?)"
         );
         probe!(mmtk, prepare_to_fork);
+        self.idle_uncommit.disable();
         self.scheduler.stop_gc_threads_for_forking();
+        self.idle_uncommit.stop();
     }
 
     /// Call this function after the VM called the `fork()` system call.
@@ -336,7 +351,77 @@ impl<VM: VMBinding> MMTK<VM> {
             "MMTk collection has not been initialized, yet (was initialize_collection() called before?)"
         );
         probe!(mmtk, after_fork);
+        self.idle_uncommit.enable();
         self.scheduler.respawn_gc_threads_after_forking(tls);
+        if *self.options.uncommit && self.get_plan().constraints().collects_garbage {
+            self.idle_uncommit.start(self);
+            self.on_gc_activity_for_uncommit();
+        }
+    }
+
+    /// Run an idle-time decommit pass across all spaces in this plan using an explicit `delay`
+    /// and optional cooperative cancellation flag.
+    pub(crate) fn decommit_idle_memory_with_cancel_and_delay(
+        &self,
+        delay: Duration,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> DecommitResult {
+        if !self.get_plan().constraints().collects_garbage {
+            return DecommitResult::empty();
+        }
+        let now_ns = now_nanos();
+        let delay_ns = delay.as_nanos().min(u64::MAX as u128) as u64;
+        let mut total = DecommitResult::empty();
+        self.get_plan().for_each_space(&mut |space| {
+            if !crate::util::heap::decommit::is_cancelled(cancel) {
+                total.merge(space.decommit_idle_pages(now_ns, delay_ns, cancel));
+            }
+        });
+        if total.decommitted_bytes > 0 {
+            self.total_decommitted_bytes
+                .fetch_add(total.decommitted_bytes, Ordering::Relaxed);
+        }
+        total
+    }
+
+    /// Run an idle-time decommit pass across all spaces in this plan using an explicit `delay`.
+    pub fn decommit_idle_memory_with_delay(&self, delay: Duration) -> DecommitResult {
+        self.decommit_idle_memory_with_cancel_and_delay(delay, None)
+    }
+
+    pub(crate) fn decommit_idle_memory_with_cancel(
+        &self,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> DecommitResult {
+        if !*self.options.uncommit {
+            return DecommitResult::empty();
+        }
+        self.decommit_idle_memory_with_cancel_and_delay(
+            Duration::from_millis(*self.options.uncommit_delay_ms as u64),
+            cancel,
+        )
+    }
+
+    /// Run an idle-time decommit pass using `options.uncommit` and `options.uncommit_delay_ms`.
+    pub fn decommit_idle_memory(&self) -> DecommitResult {
+        self.decommit_idle_memory_with_cancel(None)
+    }
+
+    /// Called after a GC pause resumes mutators or a concurrent cleanup/sweep phase drains:
+    /// arms the background `mmtk-uncommit` thread to run a decommit pass after `uncommit_delay_ms`,
+    /// without spawning threads, acquiring space locks, or issuing `madvise` syscalls while
+    /// holding scheduler locks.
+    pub(crate) fn on_gc_activity_for_uncommit(&'static self) {
+        if !*self.options.uncommit || !self.get_plan().constraints().collects_garbage {
+            return;
+        }
+        let delay_ns = (*self.options.uncommit_delay_ms as u64).saturating_mul(1_000_000);
+        self.idle_uncommit.schedule_wakeup(delay_ns);
+    }
+
+    /// Cumulative physical bytes advised back to the OS across all spaces.
+    pub fn total_decommitted_bytes(&self) -> usize {
+        self.total_decommitted_bytes.load(Ordering::Relaxed)
     }
 
     /// Generic hook to allow benchmarks to be harnessed. MMTk will trigger a GC

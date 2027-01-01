@@ -58,6 +58,13 @@ impl OSMemory for MacOS {
         unix_common::munmap(start, size)
     }
 
+    fn release_pages(start: Address, size: usize) -> Result<()> {
+        unix_common::wrap_libc_call(
+            &|| unsafe { libc::madvise(start.to_mut_ptr(), size, libc::MADV_FREE_REUSABLE) },
+            0,
+        )
+    }
+
     fn set_memory_access(start: Address, size: usize, prot: MmapProtection) -> Result<()> {
         unix_common::mprotect(start, size, prot)
     }

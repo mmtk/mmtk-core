@@ -154,6 +154,15 @@ pub trait OSMemory {
     /// Unmap a memory region.
     fn munmap(start: Address, size: usize) -> Result<()>;
 
+    /// Advise the OS that physical pages backing `[start, start + size)` are no longer needed and
+    /// may be reclaimed to reduce RSS while keeping the virtual mapping intact.
+    ///
+    /// Callers must not assume pages are zero-filled on subsequent reads unless explicitly
+    /// re-zeroed (e.g. macOS `MADV_FREE_REUSABLE` may retain stale data if not reclaimed).
+    fn release_pages(_start: Address, _size: usize) -> Result<()> {
+        Ok(())
+    }
+
     /// Change the protection of a memory region to the specified protection.
     fn set_memory_access(start: Address, size: usize, prot: MmapProtection) -> Result<()>;
 

@@ -10,7 +10,7 @@ use crate::util::Address;
 use crate::util::ObjectReference;
 
 use crate::util::heap::layout::vm_layout::{vm_layout, LOG_BYTES_IN_CHUNK};
-use crate::util::heap::{PageResource, VMRequest};
+use crate::util::heap::{DecommitResult, PageResource, VMRequest};
 use crate::util::options::Options;
 use crate::vm::{ActivePlan, Collection};
 
@@ -440,6 +440,31 @@ pub trait Space<VM: VMBinding>: 'static + SFT + Sync + Downcast {
     /// Set the side log bits for allocated regions in this space.
     /// This method is only called if the plan knows the log bits are side metadata.
     fn set_side_log_bits(&self);
+
+    /// Advise the OS to reclaim physical pages backing empty free blocks, regions, or extents
+    /// in this space that have remained unused for at least `delay_ns` nanoseconds as of `now_ns`.
+    fn decommit_idle_pages(
+        &self,
+        now_ns: u64,
+        delay_ns: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> DecommitResult {
+        let space = self.as_space();
+        if space.is::<crate::policy::lockfreeimmortalspace::LockFreeImmortalSpace<VM>>()
+            || space.is::<crate::policy::marksweepspace::malloc_ms::MallocSpace<VM>>()
+        {
+            return DecommitResult::empty();
+        }
+        #[cfg(feature = "vm_space")]
+        if space.is::<crate::policy::vmspace::VMSpace<VM>>() {
+            return DecommitResult::empty();
+        }
+        if self.common().immortal {
+            return DecommitResult::empty();
+        }
+        self.get_page_resource()
+            .decommit_idle_pages(now_ns, delay_ns, cancel)
+    }
 }
 
 /// Print the VM map for a space.

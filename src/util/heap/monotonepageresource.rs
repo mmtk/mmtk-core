@@ -1,3 +1,6 @@
+use super::decommit::{
+    decommit_page_range, is_cancelled, now_nanos, DecommitResult, RETRY_BACKOFF_NS,
+};
 use super::layout::vm_layout::{BYTES_IN_CHUNK, PAGES_IN_CHUNK};
 use crate::policy::space::required_chunks;
 use crate::util::address::Address;
@@ -41,6 +44,13 @@ pub enum MonotonePageResourceConditional {
         zeroing_cursor: Address,
         /** Current limit of zeroing.  If zeroingCursor < zeroingSentinel, zeroing is still happening. */
         zeroing_sentinel: Address,
+        /// Highest cursor address with physically committed backing pages.
+        committed_hwm: Address,
+        /// Highest cursor reached during the active idle-decay window (`[idle_floor, committed_hwm)`
+        /// has remained completely unused since `idle_since_ns`).
+        idle_floor: Address,
+        /// Start timestamp of the active idle-decay window (`0` = none).
+        idle_since_ns: u64,
     },
     Discontiguous,
 }
@@ -138,6 +148,26 @@ impl<VM: VMBinding> PageResource<VM> for MonotonePageResource<VM> {
             sync.cursor = tmp;
             debug!("update cursor = {}", tmp);
 
+            if let MonotonePageResourceConditional::Contiguous {
+                committed_hwm,
+                idle_floor,
+                idle_since_ns,
+                ..
+            } = &mut sync.conditional
+            {
+                if tmp > *committed_hwm {
+                    *committed_hwm = tmp;
+                }
+                if *idle_since_ns != 0 {
+                    if tmp > *idle_floor {
+                        *idle_floor = tmp;
+                    }
+                    if *idle_floor >= *committed_hwm {
+                        *idle_since_ns = 0;
+                    }
+                }
+            }
+
             /* In a contiguous space we can bump along into the next chunk, so preserve the currentChunk invariant */
             if self.common().contiguous && chunk_align_down(sync.cursor) != sync.current_chunk {
                 debug_assert!(
@@ -157,6 +187,104 @@ impl<VM: VMBinding> PageResource<VM> for MonotonePageResource<VM> {
             })
         }
     }
+
+    fn decommit_idle_pages(
+        &self,
+        now_ns: u64,
+        delay_ns: u64,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> DecommitResult {
+        if is_cancelled(cancel) {
+            return DecommitResult::empty();
+        }
+        let mut sync = self.sync.lock().unwrap();
+        let cursor = sync.cursor;
+        let MonotonePageResourceConditional::Contiguous {
+            committed_hwm,
+            idle_floor,
+            idle_since_ns,
+            ..
+        } = &mut sync.conditional
+        else {
+            return DecommitResult::empty();
+        };
+
+        if *committed_hwm <= cursor {
+            *idle_since_ns = 0;
+            return DecommitResult::empty();
+        }
+        if delay_ns == 0 {
+            return match decommit_page_range(cursor, *committed_hwm - cursor) {
+                Ok(decommitted) => {
+                    *committed_hwm = cursor;
+                    *idle_floor = cursor;
+                    *idle_since_ns = 0;
+                    DecommitResult {
+                        decommitted_bytes: decommitted,
+                        pending_bytes: 0,
+                        next_eligible_in_ns: u64::MAX,
+                    }
+                }
+                Err(_) => {
+                    *idle_floor = cursor;
+                    *idle_since_ns = now_ns;
+                    DecommitResult {
+                        decommitted_bytes: 0,
+                        pending_bytes: *committed_hwm - cursor,
+                        next_eligible_in_ns: RETRY_BACKOFF_NS,
+                    }
+                }
+            };
+        }
+        if *idle_since_ns == 0 || *committed_hwm <= *idle_floor {
+            *idle_floor = cursor;
+            *idle_since_ns = now_ns;
+            return DecommitResult {
+                decommitted_bytes: 0,
+                pending_bytes: *committed_hwm - *idle_floor,
+                next_eligible_in_ns: delay_ns,
+            };
+        }
+
+        let elapsed = now_ns.saturating_sub(*idle_since_ns);
+        if elapsed >= delay_ns {
+            match decommit_page_range(*idle_floor, *committed_hwm - *idle_floor) {
+                Ok(decommitted) => {
+                    *committed_hwm = *idle_floor;
+                    if *committed_hwm > cursor {
+                        *idle_floor = cursor;
+                        *idle_since_ns = now_ns;
+                        DecommitResult {
+                            decommitted_bytes: decommitted,
+                            pending_bytes: *committed_hwm - *idle_floor,
+                            next_eligible_in_ns: delay_ns,
+                        }
+                    } else {
+                        *idle_since_ns = 0;
+                        DecommitResult {
+                            decommitted_bytes: decommitted,
+                            pending_bytes: 0,
+                            next_eligible_in_ns: u64::MAX,
+                        }
+                    }
+                }
+                Err(_) => {
+                    *idle_since_ns = now_ns;
+                    DecommitResult {
+                        decommitted_bytes: 0,
+                        pending_bytes: *committed_hwm - *idle_floor,
+                        next_eligible_in_ns: delay_ns.max(RETRY_BACKOFF_NS),
+                    }
+                }
+            }
+        } else {
+            DecommitResult {
+                decommitted_bytes: 0,
+                pending_bytes: *committed_hwm - *idle_floor,
+                next_eligible_in_ns: delay_ns - elapsed,
+            }
+        }
+    }
 }
 
 impl<VM: VMBinding> MonotonePageResource<VM> {
@@ -173,6 +301,9 @@ impl<VM: VMBinding> MonotonePageResource<VM> {
                     start,
                     zeroing_cursor: sentinel,
                     zeroing_sentinel: start,
+                    committed_hwm: start,
+                    idle_floor: start,
+                    idle_since_ns: 0,
                 },
             }),
             _p: PhantomData,
@@ -279,6 +410,18 @@ impl<VM: VMBinding> MonotonePageResource<VM> {
             self.common.accounting.reserve_and_commit(pages);
             guard.current_chunk = chunk;
             guard.cursor = cursor;
+            if let MonotonePageResourceConditional::Contiguous {
+                committed_hwm,
+                idle_floor,
+                idle_since_ns,
+                ..
+            } = &mut guard.conditional
+            {
+                if *committed_hwm > cursor && *idle_since_ns == 0 {
+                    *idle_floor = cursor;
+                    *idle_since_ns = now_nanos();
+                }
+            }
         } else {
             let mut chunk_start = self.common.get_head_discontiguous_region();
             let mut release_regions = false;
@@ -319,11 +462,24 @@ impl<VM: VMBinding> MonotonePageResource<VM> {
     unsafe fn release_pages(&self, guard: &mut MutexGuard<MonotonePageResourceSync>) {
         // TODO: concurrent zeroing
         if self.common().contiguous {
-            guard.cursor = match guard.conditional {
-                MonotonePageResourceConditional::Contiguous { start: _start, .. } => _start,
+            let start = match guard.conditional {
+                MonotonePageResourceConditional::Contiguous { start, .. } => start,
                 _ => unreachable!(),
             };
-            guard.current_chunk = guard.cursor;
+            guard.cursor = start;
+            guard.current_chunk = start;
+            if let MonotonePageResourceConditional::Contiguous {
+                committed_hwm,
+                idle_floor,
+                idle_since_ns,
+                ..
+            } = &mut guard.conditional
+            {
+                if *committed_hwm > start && *idle_since_ns == 0 {
+                    *idle_floor = start;
+                    *idle_since_ns = now_nanos();
+                }
+            }
         } else if !guard.cursor.is_zero() {
             let bytes = guard.cursor - guard.current_chunk;
             self.release_pages_extent(guard.current_chunk, bytes);
